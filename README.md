@@ -1,196 +1,126 @@
-<p align="left">
- <img src="https://github.com/user-attachments/assets/faaee057-131d-47da-b841-8832d536e5c5" width="70%" /> 
-</p>
+# MPX · Go2 质心动力学 MPC 与强化学习
 
-This repo implements the code for legged robot MPC and Trajectory Optimization all in JAX. 
+MPX 是基于 JAX 的机器人模型预测控制（MPC）与轨迹优化库。求解器使用 JIT 编译和并行扫描，支持在 GPU 上批量求解多个环境的 MPC。本仓库在此基础上提供 Go2 权重学习流程，涵盖 Isaac Lab 训练、Isaac Sim 回放和原生 MuJoCo 跨仿真器评估（sim2sim）。
 
-<p align="center">
-  <img src="https://github.com/user-attachments/assets/de8b9650-684e-4f31-82e4-9a0035f50f8e" width="48%" />
-  
-  <img src="https://github.com/user-attachments/assets/22d8fcd2-32f4-41c5-acb6-7eedf1bc66ee" width="48%" />
-</p>
-<div align="center">
-  <a href="#Installation"><b>Installation</b></a> |
-  <a href="https://arxiv.org/abs/2506.07823"><b>Paper</b></a> |
-  <a href="https://youtu.be/zquKLxbAU_Y"><b>Video</b></a> |
-  
-</div>
+| 用途 | 入口 |
+| --- | --- |
+| Go2 多环境 MPC | [`mpx/examples/multi_env.py`](mpx/examples/multi_env.py)，支持原生 MuJoCo 和 MJX |
+| Isaac Sim 多环境 MPC | [`mpx/examples/multi_env_issac.py`](mpx/examples/multi_env_issac.py)，使用 PhysX 推进环境，配置见 [Isaac Sim 说明](docs/isaac_sim.md) |
+| PPO 训练、续训与回放 | [Go2 MPC-RL 项目文档](projects/mpc_rl/README.md) |
+| 原生 MuJoCo 策略部署 | [MuJoCo sim2sim 部署说明](projects/mpc_rl/docs/mujoco_deployment.md) |
 
+## 快速开始
 
-## Features
-The Isaac Lab / RSL-RL project for learning SRBD MPC cost-weight scales is in
-[`projects/mpc_rl`](projects/mpc_rl/README.md). It reuses Isaac Sim 4.2 and supports
-one-stage PPO, configurable height scans, optional observation history, inherited
-Go2 randomization and terrain curriculum, and batched MPC during both training
-and inference.
-
-**MPX** is a [JAX](https://github.com/google/jax) library that provides:
-
-✅ **True GPU Parallelism**
-Exploits both temporal and state-space parallel scans directly on the GPU, without approximations or offline precomputations. Lower the complexity to $\mathcal{O}(\log^2{n}\log{N} + \log^2{m})$  from the classical $\mathcal{O}(N(n + m)^3)$ where n = state dim, m = control dim, N = horizon length
-
-✅ **JAX Autodiff & Vectorization**
-Fully differentiable solver easily integrates into learning pipelines and supports batched RL-style environments.
-
-✅ **A multiple-shooting SQP** formulation solves the KKT system in parallel, maintaining exactness and fast convergence.
-
-✅ **MJX MODELS** Support [MJX](https://mujoco.readthedocs.io/en/stable/mjx.html) whole body dynamics (included examples with [**Talos**](https://github.com/iit-DLSLab/mpx/blob/main/examples/mjx_talos.py), [**H1**](https://github.com/iit-DLSLab/mpx/blob/main/examples/mjx_h1.py), [**Aliengo**](https://github.com/iit-DLSLab/mpx/blob/main/examples/mjx_quad.py) and **Go2**)
-
-The solver is wrapped by the `MPCControllerWrapper` class, and all the settings (such as the dynamics model and cost function to be used) can be changed in the config files. Examples for various legged robots are provided in the `examples` folder.
-> **Note:**  
-> If you want to solve multiple MPC in parallel, look at the examples/multi_env.py
-> `MPCWrapper` is designed to use the whole body model, if you want to use the srbd model, use `mpc_wrapper_srbd.py`; look at examples/srbd_quad.py
-
-`multi_env.py` supports both controllers. Select SRBD with
-`python -m mpx.examples.multi_env --n-env 64 --disable-self-collision --dynamics-model srbd`
-or select whole-body MPC with `--dynamics-model wb`. The default is set by
-`dynamics_model` in `config_go2.py`. SRBD optimizes 13 base states and foot forces;
-`SRBDMPCWrapper` converts these forces into joint torques using the measured joint
-state and a foot tracking controller. Its mass and fixed nominal inertia come
-from the Go2 MuJoCo model. Keep `config_go2.dynamics` as the whole-body factory;
-changing only its function name does not switch the state, cost, or control units.
-
-With `mpx_env` activated and pip-installed CUDA libraries, use the launcher if
-the shell inherits CUDA/ROS library paths from other installations:
+以下命令在仓库根目录运行。`mpx/jax_ocp_solvers`、`third_party/IsaacLab` 和 `third_party/rsl_rl` 的源码随仓库提供，克隆后即可在这些路径下找到。
 
 ```bash
-bash mpx/examples/run_multi_env.sh --dynamics-model srbd --n-env 1
+git clone https://github.com/licongfei001/MPC-RL.git mpx
+cd mpx
 ```
 
-The launcher clears `LD_LIBRARY_PATH` only for the child Python process. This
-prevents a system cuBLAS from overriding the cuBLAS required by pip's cuSolver.
-One observed symptom is `gpusolverDnCreate(&handle) failed: cuSolver internal error`;
-loading cuSolver directly reveals `undefined symbol: cublasSetEnvironmentMode`.
-The equivalent one-off command is
-`env -u LD_LIBRARY_PATH python -m mpx.examples.multi_env --dynamics-model srbd --n-env 1`.
-See the [JAX CUDA installation guidance](https://docs.jax.dev/en/latest/installation.html#nvidia-gpu).
+### Go2 多环境 MPC
 
-Articulated centroidal MPC is available with `--dynamics-model cen` in
-`multi_env.py`, or through `CentroidalMPCWrapper` (also named `CENMPCWrapper`) in
-`mpx/utils/mpc_wrapper_cen.py`. It uses the same Go2 config and measured-state API:
-`data = controller.make_data()` and
-`data, tau = controller.run(data, measured_state, command, contact)`.
-For Go2 it optimizes 25 states `[base position, wxyz quaternion, joint positions,
-world linear momentum, world angular momentum about the CoM]` and 24 controls
-`[joint velocities, world foot forces in FL/FR/RL/RR order]`. The articulated
-momentum matrix and contact moment arms are recomputed from MJX kinematics.
-The wrapper converts optimized forces and velocities to bounded joint torques
-using inverse dynamics; `cen_joint_kp` and `cen_joint_kd` optionally set joint
-tracking gains (defaults 40 and 5). The cost reuses the whole-body references
-and weights, with `dq` weighting joint speeds and `grf` weighting force tracking;
-stance foot velocity is penalized with `contact` weights to prevent foot slip.
-Joint feedback is added as torque after inverse dynamics. The cost uses
-Gauss–Newton curvature to avoid exact Hessians of articulated tracking costs
-and indefinite tracking Hessians. `tau` is unused. Both solver modes (`primal_dual` and `fddp`) are
-supported. The original `quadruped_centrodial_dynamics` spelling remains an
-alias for `quadruped_centroidal_dynamics`.
-
-Centroidal solves start from scheduled gravity-support forces. Non-finite
-solutions fall back to these forces, and `data.solver_valid` reports whether
-the latest solver trajectories are finite. The example logs the failed solve count.
-`--mpc-batch-size` limits simultaneous solves (centroidal default: 1)
-to bound peak workspace memory independently of `--n-env`. For example:
+用于独立运行 MPC 的 Linux 环境可以通过 Pixi 创建。已有 JAX / MuJoCo / MJX 环境时，可以用环境中的 `python` 执行同一个模块。
 
 ```bash
-python -m mpx.examples.multi_env --dynamics-model cen --n-env 4 --mpc-batch-size 1 --command-mode constant --command 0.2 0 0
-```
-
-Increase the batch size when GPU memory permits to trade startup/workspace
-cost for parallel solve throughput.
-
-Before importing JAX, the example defaults GPU preallocation to `false` and
-the allocator memory fraction to `0.5`, respecting existing environment settings.
-It also sets `JAX_COMPILATION_CACHE_DIR` before importing the config modules,
-whose array creation can otherwise initialize JAX before the cache is configured.
-These reduce competition with the viewer/desktop. MPC batching does not reduce
-the MJX physics batch size or guarantee protection against driver failures. The first compilation
-can still take time; subsequent runs reuse `./jax_cache`. The viewer closes on
-normal exit, interruption and exceptions.
-Viewers without `Handle.set_texts` skip optional text overlays; status remains
-available in the terminal.
-
-The current Go2 scene retains body and leg collision geoms as well as the four
-foot spheres. `--disable-self-collision` filters robot/robot contacts while
-retaining robot/ground contacts. `multi_env.py` defaults to native MuJoCo physics, like
-`mjx_talos.py`, while MPC remains batched in JAX. Each environment has independent
-physics data; rendering uses a separate copy. Select `--sim-backend mjx` for
-device-batched MJX physics. Both backends load the Go2 model and flat scene.
-The `sim steps` log reports accumulated physics time and the average per batch
-step; `MPC` reports the most recent controller update.
-
-## Task examples
-| Acrobot Swing-Up | Quadruped Trot | Humanoid Jump | Quadruped Barrel Roll | Obstacle Avoidance |
-|---|---|---|---|---|
-| <img src="https://github.com/user-attachments/assets/af15576c-8fab-4e53-ac06-8f9e648703f6" width="100%" /> | <img src="https://github.com/user-attachments/assets/51f7eb3e-b344-4a92-9b16-837ca5dc71c6" width="100%" /> | <img src="https://github.com/user-attachments/assets/7b39eef5-a7d5-4243-a590-a6dab0b12af2" width="100%" /> | <img src="https://github.com/user-attachments/assets/7a875ce6-ea40-467a-b732-f473e5f40a02" width="100%" /> |<img width="100%" alt="obstacle_avoidance" src="https://github.com/user-attachments/assets/fbc6f156-c549-4353-a8c6-4ba43675aac5" />
-
-## Available solvers
-
-| Solver | Multiple shooting | Dynamics | Integrator | Stage Equality | Inequality constraints |
-|---|---|---|---|---|---|
-| `primal-dual` | ✔️ | Forward | Semi-implicit | ❎ | ❎ (Soft Cost barrier) |
-| `fddp` | ✔️ (dynamics defects) | Forward | Semi-implicit | ❎ | ❎ (Soft Cost barrier) |
-| `eq_primal_dual` | ✔️ | Forwward or Inverse | Explicit or  Implicit | ✔️ | ❎ (Soft Cost barrier) |
-| `eq_fddp` | ✔️ (dynamics defects) | Forwward or Inverse | Explicit or  Implicit | ✔️ | ❎ (Soft Cost barrier) |
-| `ip_primal_dual` | ✔️ | Forwward or Inverse | Explicit or  Implicit | ✔️ | ✔️ (interior point) |
-
-## Installation
-
-### Prerequisites
-- Install [Pixi](https://pixi.prefix.dev/latest/) - a fast conda package manager
-
-### Clone the repo
-```
-git clone git@github.com:iit-DLSLab/mpx.git
-cd mpx && git submodule update --init --recursive
-```
-
-### Set Up Environment with Pixi
-Pixi will automatically manage your environment with all dependencies including ROS 2 Humble, JAX, and build tools:
-
-```bash
-# Initialize the Pixi environment
 pixi install
-
-# Activate the environment
-pixi shell
+pixi run python -m mpx.examples.multi_env \
+  --headless --dynamics-model cen --n-env 1 --episodes 1 \
+  --command-mode constant --command 0.2 0 0
 ```
 
-### Alternative: Traditional Conda Setup (Deprecated)
-For reference, the legacy conda setup is:
+`--dynamics-model` 可选全身动力学 `wb`、单刚体动力学 `srbd` 或质心动力学 `cen`。质心模型优化 25 维状态（基座位置与姿态、关节位置、质心线动量与角动量）及 24 维输入（关节速度和足端力），再通过全身力矩接口输出 12 维关节力矩。可用 `--mpc-batch-size` 控制并行求解批次的大小，用 `--sim-backend mjx` 改用 MJX 并行推进物理。首次运行会编译 JAX 求解器，后续运行复用 `jax_cache/`。 [控制器实现](mpx/utils/mpc_wrapper_cen.py)
+
+### Go2 PPO 训练环境
+
+训练使用 Python 3.10、Isaac Sim 4.2.0、Isaac Lab v1.4.1 和 RSL-RL v2.2.4，在单张 NVIDIA GPU 上运行。配套环境使用 JAX 0.4.35、jaxlib 0.4.34 和 MuJoCo / MJX 3.2.7。已配置训练环境时，激活环境后可直接运行下面的训练命令。 [版本记录](projects/mpc_rl/versions.toml)
+
+新环境先准备 Isaac Sim 4.2.0 二进制包和 Python 3.10 Conda 环境。启动器默认从 `$CONDA_PREFIX/isaac-sim` 加载 Isaac Sim，也可用 `MPX_ISAAC_SIM_ROOT` 指定安装路径。用下面的命令从当前检出的源码安装项目与依赖。 [Linux 启动器](projects/mpc_rl/scripts/python.sh)
+
 ```bash
-conda create -n mpx_env python=3.13 -y
 conda activate mpx_env
-pip install -e .
+# Isaac Sim 位于其他目录时，先设置 MPX_ISAAC_SIM_ROOT
+python -m pip install setuptools wheel 'hatchling>=1.26'
+bash projects/mpc_rl/scripts/python.sh -m pip install \
+  -c docker/constraints.txt -r requirements-isaac42.txt -r projects/mpc_rl/requirements.txt
+bash projects/mpc_rl/scripts/python.sh -m pip install --no-deps --no-build-isolation \
+  -e . -e projects/mpc_rl -e third_party/rsl_rl \
+  -e third_party/IsaacLab/source/extensions/omni.isaac.lab \
+  -e third_party/IsaacLab/source/extensions/omni.isaac.lab_assets \
+  -e third_party/IsaacLab/source/extensions/omni.isaac.lab_tasks
 ```
 
+默认会加载 Isaac Lab 配置中的官方 Go2 USD。使用本地镜像时，传入 `--robot-usd /path/to/go2.usd`，并保留 USD 引用的资产。
 
-## RUN example
+### 训练、回放与 sim2sim
+
+单阶段 PPO 的 actor 每 20 ms 根据观测输出一组权重参数。每个环境用映射后的 scale 缩放基准代价权重，再由批量质心 MPC 求解、全身力矩接口和 DC 电机模型驱动 Go2。PhysX 每 2 ms 推进一次。默认使用非对称 actor–critic，critic 可读取足端接触力、实际关节力矩及可选的上一轮 MPC 预测轨迹。
+
+当前代码默认使用平地、4096 个环境、10000 次 PPO 更新、单帧观测，以及 48 个独立 scale。默认映射为 `piecewise-log`，scale 上界为 1000，下界为其倒数。`--terrain rough` 启用粗糙地形及地形课程，配合 `--small-terrain` 可缩小联调场景。用 `--weight-size 12` 共享权重，或通过 `--weight-param` 选择 `linear`、`piecewise-log`、`blp`、`solp`。接触、非接触足力和摩擦软约束使用固定权重。 [训练入口](projects/mpc_rl/scripts/train.py) · [训练配置](projects/mpc_rl/mpx_rl/runtime.py) · [权重映射](projects/mpc_rl/mpx_rl/weights.py)
+
+先用少量环境完成一次 PPO 更新。`--log-dir` 为必填参数。
+
 ```bash
-# Using Pixi
-pixi run python mpx/examples/mjx_quad.py
-
-# Or activate the environment first
-pixi shell
-python mpx/examples/mjx_quad.py
+bash projects/mpc_rl/scripts/python.sh projects/mpc_rl/scripts/train.py \
+  --headless --num-envs 8 --terrain plane --rollout-steps 4 \
+  --max-iterations 1 --log-dir logs/go2-smoke
 ```
 
-Use the keyboard's arrows to control the robot.
+用生成的 checkpoint 在 Isaac Sim 中回放，再在原生 MuJoCo 中运行同一套策略和 MPC。MuJoCo 物理在 CPU 上运行，策略和 MPC 可选择 `--device cpu` 或 `--device cuda:0`。
 
+```bash
+bash projects/mpc_rl/scripts/python.sh projects/mpc_rl/scripts/play.py \
+  --headless --num-envs 8 --steps 500 \
+  --checkpoint logs/go2-smoke/model_final.pt
 
-> **Note:**  
-The first time running the script it can take more than a minute to JIT the solver
+bash projects/mpc_rl/scripts/mujoco.sh --headless \
+  --checkpoint logs/go2-smoke/model_final.pt --duration 10
+```
 
-## Citing this work
+续训时在训练命令中加入 `--checkpoint`，并为新一轮训练指定 `--log-dir`。跨机器运行时，复制 checkpoint 所在的完整目录，其中包含 `model_final.pt`、`agent.yaml`、`contract.json` 和 `deployment.json`。旧 SRBD 24 维或早期质心 60 维 checkpoint 需要用当前版本重新训练。训练日志、checkpoint、评估报告和 JAX 缓存分别由运行命令写入 `logs/`、`artifacts/` 与 `jax_cache/`，在需要时单独传输。
+
+### Docker 训练
+
+仓库提供两份基于 Ubuntu 20.04 和 Isaac Sim 4.2 的 Dockerfile。[Dockerfile.server01](Dockerfile.server01) 使用 Isaac Sim 自带的 PyTorch 2.4 / CUDA 11.8。[Dockerfile.server2](Dockerfile.server2) 为 Blackwell（`sm_120`）配置 PyTorch 2.7 / CUDA 12.8。宿主机需要 NVIDIA 驱动和 NVIDIA Container Toolkit。下面以 `server01` 和宿主机 GPU 0 为例。
+
+```bash
+docker build --platform linux/amd64 -f Dockerfile.server01 \
+  --build-arg MPX_UID="$(id -u)" --build-arg MPX_GID="$(id -g)" \
+  -t mpx-env:isaac42 .
+
+mkdir -p logs jax_cache
+docker run --rm --init --gpus device=0 --shm-size=2g \
+  -e ACCEPT_EULA=Y \
+  -v "$PWD/logs:/mpx/logs" \
+  -v "$PWD/jax_cache:/workspace/mpx/jax_cache" \
+  mpx-env:isaac42 --num-envs 8 --rollout-steps 4 \
+  --max-iterations 1 --log-dir logs/docker-smoke
+```
+
+`ACCEPT_EULA=Y` 表示接受 NVIDIA Omniverse 许可协议。 [许可协议](https://docs.omniverse.nvidia.com/app_isaacsim/common/NVIDIA_Omniverse_License_Agreement.html)
+
+## 源码与文档
+
+- **MPC 与轨迹优化**。控制器、模型和示例位于 `mpx/`。GPU 求解器提供基于 primal-dual iLQR 的 `mpc()` 和采用并行反向传播的 `fddp_mpc()`。 [求解器 README](mpx/jax_ocp_solvers/README.md) · [模型配置](mpx/config/) · [运行示例](mpx/examples/)
+- **Isaac Lab**。提供训练用 PhysX 环境、传感器、机器人资源和参考任务。 [Isaac Lab README](third_party/IsaacLab/README.md) · [文档构建](third_party/IsaacLab/docs/README.md) · [框架](third_party/IsaacLab/source/extensions/omni.isaac.lab/docs/README.md) · [机器人与物体资源](third_party/IsaacLab/source/extensions/omni.isaac.lab_assets/docs/README.md) · [环境套件](third_party/IsaacLab/source/extensions/omni.isaac.lab_tasks/docs/README.md) · [Spot 任务致谢](third_party/IsaacLab/source/extensions/omni.isaac.lab_tasks/omni/isaac/lab_tasks/manager_based/locomotion/velocity/config/spot/README.md)
+- **RSL-RL**。提供 PPO runner 与训练日志接口。项目默认记录 TensorBoard，可通过 `--logger wandb` 启用 W&B。 [RSL-RL README](third_party/rsl_rl/README.md)
+- **机器人资源**。`mpx/data/` 包含 Go2、Aliengo、Spot 和人形机器人的模型。各模型 README 记录资产来源、MJCF 转换过程及许可证。 [Spot](mpx/data/spot/README.md) · [Boston Dynamics Spot](mpx/data/boston_dynamics_spot/README.md) · [PAL Talos](mpx/data/pal_talos/README.md) · [Unitree H1](mpx/data/unitree_h1/README.md) · [Unitree G1](mpx/data/unitree_g1/README.md)
+
+## 许可与引用
+
+MPX 采用 BSD 3-Clause 许可。Isaac Lab、RSL-RL 和机器人资产的许可见各自目录。 [MPX 许可证](LICENSE) · [Isaac Lab 许可证](third_party/IsaacLab/LICENSE) · [RSL-RL 许可证](third_party/rsl_rl/LICENSE)
+
+MPX 求解器对应论文 *Primal-Dual iLQR for GPU-Accelerated Learning and Control in Legged Robots*，发表于 IEEE Robotics and Automation Letters。 [论文](https://arxiv.org/abs/2506.07823)
 
 ```bibtex
 @article{amatuccisousa26ral,
- author={Amatucci, Lorenzo and Sousa-Pinto, João and Turrisi, Giulio and Orban, Dominique and Barasuol, Victor and Semini, Claudio},
- title={Primal-Dual iLQR for GPU-Accelerated Learning and Control in Legged Robots},
- year={2026},
- volume={11},
- number={1},
- pages={1010-1017},
- journal={IEEE Robotics and Automation Letters},
- doi={10.1109/LRA.2025.3632610}
+  author = {Amatucci, Lorenzo and Sousa-Pinto, João and Turrisi, Giulio and Orban, Dominique and Barasuol, Victor and Semini, Claudio},
+  title = {Primal-Dual iLQR for GPU-Accelerated Learning and Control in Legged Robots},
+  journal = {IEEE Robotics and Automation Letters},
+  year = {2026},
+  volume = {11},
+  number = {1},
+  pages = {1010--1017},
+  doi = {10.1109/LRA.2025.3632610}
 }
 ```
