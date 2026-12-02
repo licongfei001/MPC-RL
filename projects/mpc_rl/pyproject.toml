@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mpx-rl"
+version = "0.1.0"
+description = "RSL-RL PPO learns elementwise centroidal MPC cost scales in Isaac Lab"
+requires-python = ">=3.10,<3.11"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["mpx_rl*"]

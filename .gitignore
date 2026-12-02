@@ -1,0 +1,32 @@
+./jaxcache
+./logs
+# Local runtime output
+/logs/
+/artifacts/
+/jax_cache/
+/jaxcache/
+/work/
+/.config/
+/.nvidia-omniverse/
+/.run/
+/MUJOCO_LOG.TXT
+/third_party/IsaacLab/_isaac_sim
+wandb/
+*.log
+events.out.tfevents.*
+
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+.cache/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pixi/
+.venv/
+*.egg-info/
+
+# Local credentials
+.env
+.env.local
+.env.*.local

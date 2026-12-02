@@ -1,0 +1,103 @@
+FROM nvcr.io/nvidia/isaac-sim:4.2.0@sha256:b606646df3aab3f38ba655ce96cdf8f45a13bb167f01c4b2992e40d6f2900089 AS isaac_sim
+
+# Keep the Focal user space and take the simulator distribution from NVIDIA's image.
+FROM public.ecr.aws/docker/library/ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        bzip2 ca-certificates curl git libatomic1 libegl1 libgl1 libglib2.0-0 libglu1-mesa libgomp1 \
+        libnghttp2-14 libnss3 libpulse0 libsm6 libvulkan1 libx11-xcb1 libxi6 libxkbcommon0 \
+        libxrandr2 libxt6 tzdata vim python3-yaml tmux \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV MAMBA_ROOT_PREFIX=/opt/conda \
+    CONDA_PREFIX=/opt/conda/envs/mpx_env \
+    MPX_ISAAC_SIM_ROOT=/isaac-sim \
+    MPX_ISAAC_LAB_ROOT=/workspace/mpx/third_party/IsaacLab \
+    MPX_TRAIN_LOG_ROOT=/mpx/logs/go2_centroidal_weights \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics \
+    VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    LANG=C.UTF-8
+ENV PATH="/opt/mpx/bin:${CONDA_PREFIX}/bin:${PATH}"
+
+RUN curl -fsSL --retry 3 https://conda.anaconda.org/conda-forge/linux-64/micromamba-2.3.2-0.tar.bz2 \
+        -o /tmp/micromamba.tar.bz2 \
+    && echo '5512233cdd8564a671626081026dc861537a963baa06706baab08fac6f3bb9d2  /tmp/micromamba.tar.bz2' | sha256sum -c - \
+    && tar -xjf /tmp/micromamba.tar.bz2 -C /usr/local bin/micromamba \
+    && rm /tmp/micromamba.tar.bz2 \
+    && micromamba create -y -n mpx_env --override-channels -c conda-forge \
+        'python=3.10' pip 'setuptools=75' wheel 'hatchling>=1.26' \
+    && micromamba clean --all --yes
+
+COPY --from=isaac_sim /isaac-sim/ /isaac-sim/
+COPY --from=isaac_sim /etc/vulkan/icd.d/nvidia_icd.json /etc/vulkan/icd.d/nvidia_icd.json
+
+WORKDIR /workspace/mpx
+COPY requirements-isaac42.txt ./
+COPY projects/mpc_rl/requirements.txt projects/mpc_rl/requirements.txt
+COPY projects/mpc_rl/scripts/python.sh projects/mpc_rl/scripts/python.sh
+COPY docker/constraints.txt docker/constraints.txt
+ARG PIP_INDEX_URL=https://pypi.org/simple
+RUN --mount=type=cache,target=/root/.cache/pip \
+    bash projects/mpc_rl/scripts/python.sh -m pip install \
+        -c docker/constraints.txt -r requirements-isaac42.txt -r projects/mpc_rl/requirements.txt
+
+# The standalone dashboard runs without Isaac Sim's bundled Python packages.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    env -u PYTHONPATH python -m pip install \
+        -c projects/mpc_rl/requirements.txt \
+        tensorboard absl-py==2.5.1 grpcio markdown MarkupSafe numpy packaging protobuf \
+        setuptools six tensorboard-data-server typing-extensions Werkzeug
+
+COPY . .
+RUN --mount=type=cache,target=/root/.cache/pip \
+    test -f mpx/jax_ocp_solvers/jax_ocp_solvers/__init__.py \
+    && if ! git apply --reverse --check --directory=third_party/rsl_rl \
+           projects/mpc_rl/patches/rsl_rl_git_diff.patch 2>/dev/null; then \
+           git apply --directory=third_party/rsl_rl projects/mpc_rl/patches/rsl_rl_git_diff.patch; \
+       fi \
+    && ln -s "$MPX_ISAAC_SIM_ROOT" "$MPX_ISAAC_LAB_ROOT/_isaac_sim" \
+    && ln -s "$MPX_ISAAC_SIM_ROOT" "$CONDA_PREFIX/isaac-sim" \
+    && bash projects/mpc_rl/scripts/python.sh -m pip install --no-deps --no-build-isolation \
+        -e . -e projects/mpc_rl -e third_party/rsl_rl \
+        -e third_party/IsaacLab/source/extensions/omni.isaac.lab \
+        -e third_party/IsaacLab/source/extensions/omni.isaac.lab_assets \
+        -e third_party/IsaacLab/source/extensions/omni.isaac.lab_tasks
+
+RUN bash projects/mpc_rl/scripts/python.sh - <<'PY'
+from importlib.metadata import version
+
+import jax
+import jaxlib
+import mujoco
+import torch
+import torchvision
+from omni.isaac.lab.app import AppLauncher
+from rsl_rl.runners import OnPolicyRunner
+from mpx.config import config_go2_cen
+
+assert torch.__version__ == "2.4.0+cu118"
+assert torchvision.__version__ == "0.19.0+cu118"
+assert jax.__version__ == "0.4.35" and jaxlib.__version__ == "0.4.34"
+assert mujoco.__version__ == "3.2.7"
+assert version("omni-isaac-lab") == "0.30.7" and version("rsl-rl-lib") == "2.2.4"
+PY
+
+ARG MPX_UID=1000
+ARG MPX_GID=1000
+RUN getent group "$MPX_GID" >/dev/null || groupadd --gid "$MPX_GID" mpx
+RUN useradd --uid "$MPX_UID" --gid "$MPX_GID" --create-home --shell /bin/bash mpx \
+    && install -d -o "$MPX_UID" -g "$MPX_GID" -m 700 /home/mpx/.run \
+    && install -d -o "$MPX_UID" -g "$MPX_GID" /mpx/logs "$MPX_TRAIN_LOG_ROOT" jax_cache /home/mpx/.cache /home/mpx/.cache/ov \
+    && ln -s /mpx/logs logs \
+    && mkdir -p /isaac-sim/kit/{cache,data,logs} \
+    && chown -R "$MPX_UID:$MPX_GID" /isaac-sim/kit/{cache,data,logs}
+COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/mpx-docker
+COPY --chmod=755 docker/tensorboard.sh /opt/mpx/bin/tensorboard
+
+USER mpx
+ENV HOME=/home/mpx XDG_RUNTIME_DIR=/home/mpx/.run
+RUN tensorboard --help >/dev/null
+ENTRYPOINT ["/usr/local/bin/mpx-docker"]
+CMD []

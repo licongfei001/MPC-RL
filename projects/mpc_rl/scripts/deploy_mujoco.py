@@ -1,0 +1,276 @@
+"""Isaac-trained weight policy -> centroidal MPC -> native MuJoCo sim2sim evaluation."""
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+from time import perf_counter, sleep
+
+
+def parser():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--checkpoint", type=Path, required=True)
+    cli.add_argument("--headless", action="store_true")
+    cli.add_argument("--device", choices=("cpu", "cuda:0"), default="cpu", help="Policy and MPC device; physics is native CPU MuJoCo")
+    cli.add_argument("--nominal", action="store_true", help="Use unit cost scales as an MPC baseline")
+    cli.add_argument("--duration", type=float, default=10.0, help="Maximum simulated seconds per episode")
+    cli.add_argument("--episodes", type=int, default=1)
+    cli.add_argument("--command", type=float, nargs=3, default=(0.2, 0., 0.), metavar=("VX", "VY", "WZ"))
+    cli.add_argument("--terrain", choices=("flat", "rough", "stair", "slop", "plane", "slope"), default="flat",
+                     help="Generated terrain; plane aliases flat, slope aliases slop")
+    cli.add_argument("--rough-height", type=float, default=0.06,
+                     help="Maximum rough surface elevation above the flat ground in meters")
+    cli.add_argument("--roughness", type=float, default=1.0,
+                     help="Bump density, from 0.25 to 4; larger values create more closely spaced bumps")
+    cli.add_argument("--stair-height", type=float, default=0.06, help="Rise per stair in meters")
+    cli.add_argument("--stair-depth", type=float, default=0.3, help="Depth per stair in meters")
+    cli.add_argument("--slope-angle", type=float, default=10.0, help="Ramp angle in degrees (0 < angle < 45)")
+    cli.add_argument("--scene", type=Path, help="Custom complete Go2 MJCF scene, overrides generated terrain")
+    cli.add_argument("--origin", type=float, nargs=3, default=(0., 0., 0.))
+    cli.add_argument("--yaw", type=float, default=0.0)
+    cli.add_argument("--start-height", type=float, help="Default is the training robot's initial height")
+    cli.add_argument("--observation-noise", action="store_true", help="Apply the exported training noise distributions")
+    cli.add_argument("--seed", type=int, default=42)
+    cli.add_argument("--realtime", action="store_true", help="Pace to simulation time; never skip physics/control steps")
+    cli.add_argument("--warmup", type=int, default=3, help="Compile before resetting the evaluation episode")
+    cli.add_argument("--output", type=Path, default=Path("artifacts/mpc_rl/mujoco/report.json"))
+    cli.add_argument("--trace-every", type=int, default=1, help="Save every Nth control step to JSONL")
+    cli.add_argument("--plot-scales", action=argparse.BooleanOptionalAction, default=None,
+                     help="Live scale/weight window; enabled by default with the MuJoCo viewer")
+    cli.add_argument("--plot-window", type=float, default=10., help="Rolling plot window in simulated seconds")
+    cli.add_argument("--plot-hz", type=float, default=10., help="Wall-clock display refresh rate, independent of control")
+    cli.add_argument("--plot-close-on-finish", action="store_true", help="Close charts when evaluation finishes; otherwise retain final curves")
+    return cli
+
+
+def main(args):
+    if not all(math.isfinite(x) for x in (*args.command, *args.origin, args.yaw, args.duration,
+                                        args.rough_height, args.stair_height, args.stair_depth, args.slope_angle)):
+        raise ValueError("Numeric settings must be finite")
+    if min(args.duration, args.episodes, args.warmup, args.trace_every, args.rough_height) <= 0:
+        raise ValueError("Duration, episodes, warmup, trace interval and rough height must be positive")
+    if not math.isfinite(args.roughness) or not 0.25 <= args.roughness <= 4:
+        raise ValueError("roughness must be finite and between 0.25 and 4")
+    if min(args.stair_height, args.stair_depth) <= 0 or not 0 < args.slope_angle < 45:
+        raise ValueError("Stair height/depth must be positive and slope-angle must be between 0 and 45 degrees")
+    if args.start_height is not None and (not math.isfinite(args.start_height) or args.start_height <= 0):
+        raise ValueError("start-height must be finite and positive")
+    if not all(math.isfinite(x) and x > 0 for x in (args.plot_window, args.plot_hz)):
+        raise ValueError("plot-window and plot-hz must be finite and positive")
+    # Set the backend before importing project modules that allocate JAX arrays.
+    os.environ["JAX_PLATFORMS"] = "cpu" if args.device == "cpu" else "cuda"
+    os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+    os.environ.setdefault("XLA_FLAGS", "--xla_gpu_enable_command_buffer=")
+    import jax
+    import numpy as np
+    import torch
+    import mujoco
+    from mpx.config import config_go2_cen as config_go2
+    from mpx_rl.actuation import go2_joint_armature
+    from mpx_rl.runtime import restore_contract, weight_options
+    from mpx_rl.deployment import load_deployment_spec
+    from mpx_rl.bridge import BatchedWeightMPC
+    from mpx_rl.mujoco_deployment import CheckpointPolicy, MujocoDeployment, ObservationHistory, make_model, rotation
+
+    checkpoint = args.checkpoint.resolve()
+    if not checkpoint.is_file():
+        raise FileNotFoundError(checkpoint)
+    checkpoint_args = argparse.Namespace(checkpoint=checkpoint)
+    saved = restore_contract(checkpoint_args)
+    weights = weight_options(checkpoint_args)
+    spec = load_deployment_spec(checkpoint.parent, weights)
+    motor = spec["motor"]
+    armature_source = "training_export"
+    if motor["armature"] == [0.0] * len(motor["joint_names"]):
+        armature_by_joint = go2_joint_armature(config_go2.model_path)
+        motor["armature"] = [armature_by_joint[name] for name in motor["joint_names"]]
+        armature_source = "mjcf_legacy_zero_export"
+        print("[MPX] Legacy deployment metadata has zero armature. Using the Go2 MJCF armature.", flush=True)
+    torch.manual_seed(args.seed)
+    if args.device.startswith("cuda") and not torch.cuda.is_available():
+        raise RuntimeError("CUDA unavailable; use --device cpu")
+    control_dt, physics_dt = spec["control_dt"], spec["physics_dt"]
+    decimation = round(control_dt / physics_dt)
+    if not math.isclose(decimation * physics_dt, control_dt) or not math.isclose(control_dt, 1 / config_go2.mpc_frequency):
+        raise ValueError("Deployment timing differs from the MPC configuration")
+    model = make_model(Path(config_go2.model_path), physics_dt, args.terrain, args.seed, args.rough_height, args.scene,
+                       stair_height=args.stair_height, stair_depth=args.stair_depth, slope_angle=args.slope_angle,
+                       spawn_origin=args.origin, spawn_yaw=args.yaw, roughness=args.roughness)
+    sim = MujocoDeployment(model, spec, args.origin)
+    history = ObservationHistory(spec, args.seed, args.observation_noise)
+    bridge = BatchedWeightMPC(1, saved.get("nominal_diagonals"), device=args.device)
+    # Initialize JAX's CUDA solver before torch initializes cu118's libraries;
+    # both distributions contain libcusolver.so.11 with different CUDA builds.
+    policy = None if args.nominal else CheckpointPolicy(
+        checkpoint, spec["observation_dim"], args.device, num_actions=weights.action_dim,
+    )
+    previous_action = np.zeros(weights.action_dim, dtype=np.float32)
+    commands = np.asarray(args.command, dtype=np.float32)
+    zero = torch.zeros((1, weights.action_dim), device=args.device)
+    nominal_scales = torch.ones((1, weights.weight_size), device=args.device)
+    reset = torch.ones(1, dtype=torch.bool, device=args.device)
+    no_reset = torch.zeros_like(reset)
+
+    def control(observation, reset_mask):
+        action = zero if args.nominal else policy(observation)
+        scales = nominal_scales if args.nominal else weights(action)
+        applied_scales = weights.expand(scales)
+        measured = tuple(torch.tensor(x[None], device=args.device) for x in sim.measurements())
+        command = torch.tensor(commands[None], device=args.device)
+        control = bridge.solve(measured, command, applied_scales, reset_mask, return_joint_targets=True)
+        torque, joint_pos_ref, joint_vel_ref = (value[0].cpu().numpy() for value in control)
+        return action[0].cpu().numpy(), scales[0].cpu().numpy(), applied_scales, torque, (joint_pos_ref, joint_vel_ref)
+
+    print(f"[MPX] Native MuJoCo {mujoco.__version__}; JAX {jax.devices()}; "
+          f"obs={spec['observation_dim']}, MPC/policy={1/control_dt:g} Hz, physics={1/physics_dt:g} Hz", flush=True)
+    print(f"[MPX] {weights.weight_param}: {weights.action_dim} actor outputs, "
+          f"{weights.weight_size} scales in [{weights.scale_min:g}, {weights.scale_max:g}] "
+          f"from {checkpoint.parent / 'contract.json'}", flush=True)
+    print("[MPX] Compiling/warming up before measurement...", flush=True)
+    sim.reset(args.yaw, args.start_height)
+    warmup_start = perf_counter()
+    for index in range(args.warmup):
+        observation = history.append(sim.frame(commands, previous_action))
+        previous_action, _, _, torque, joint_targets = control(observation, reset if index == 0 else no_reset)
+        sim.step(torque, decimation, joint_targets=joint_targets)
+    warmup_seconds = perf_counter() - warmup_start
+    # Warm-up does not advance the evaluation's robot, policy history or gait phase.
+    history = ObservationHistory(spec, args.seed, args.observation_noise)
+    report_episodes, timings, mpc_times = [], [], []
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    trace_path = args.output.with_suffix(".jsonl")
+    viewer = None
+    monitor = None
+    reset_requested = False
+
+    def on_key(key):
+        nonlocal reset_requested
+        if key == 87: commands[0] += 0.1  # W
+        elif key == 83: commands[0] -= 0.1  # S
+        elif key == 65: commands[1] += 0.1  # A
+        elif key == 68: commands[1] -= 0.1  # D
+        elif key == 81: commands[2] += 0.1  # Q
+        elif key == 69: commands[2] -= 0.1  # E
+        elif key == 32: commands[:] = 0  # Space
+        elif key == 82: reset_requested = True  # R
+
+    closed = False
+    try:
+        show_plot = not args.headless if args.plot_scales is None else args.plot_scales
+        if show_plot:
+            from mpx_rl.scale_monitor import ScaleMonitor
+            from mpx_rl.weights import LAYOUT
+            nominal = np.concatenate([np.diag(np.asarray(bridge.nominal[key])) for key, _ in LAYOUT])
+            monitor = ScaleMonitor(nominal, (weights.scale_min, weights.scale_max), control_dt,
+                                   window=args.plot_window, refresh_hz=args.plot_hz)
+            print("[MPX] Live scale/weight charts run in a separate process.", flush=True)
+        if not args.headless:
+            import mujoco.viewer
+            viewer = mujoco.viewer.launch_passive(model, sim.data, key_callback=on_key)
+            viewer.cam.distance = 2.2
+            viewer.cam.elevation = -20
+            print("[MPX] W/S: vx, A/D: vy, Q/E: yaw rate, Space: stop, R: end/reset episode", flush=True)
+        with trace_path.open("w") as trace, torch.inference_mode():
+            for episode in range(args.episodes):
+                sim.reset(args.yaw, args.start_height)
+                history.reset()
+                previous_action = np.zeros(weights.action_dim, dtype=np.float32)
+                reset_requested = False
+                xy_errors, yaw_errors, heights = [], [], []
+                peak_effort = 0.0
+                wall_start = perf_counter()
+                reason = "duration"
+                for step in range(math.ceil(args.duration / control_dt)):
+                    if viewer is not None and not viewer.is_running():
+                        reason, closed = "window_closed", True
+                        break
+                    if reset_requested:
+                        reason = "manual_reset"
+                        break
+                    started = perf_counter()
+                    observation = history.append(sim.frame(commands, previous_action))
+                    previous_action, scales, applied_scales, torque, joint_targets = control(
+                        observation, reset if step == 0 else no_reset,
+                    )
+                    sim.step(torque, decimation, joint_targets=joint_targets)
+                    elapsed = perf_counter() - started
+                    timings.append(elapsed * 1000)
+                    mpc_times.append(bridge.last_solve_ms)
+                    qpos, qvel, _ = sim.measurements()
+                    velocity_b = rotation(qpos[3:7]).T @ qvel[:3]
+                    xy_errors.append(float(np.linalg.norm(velocity_b[:2] - commands[:2])))
+                    yaw_errors.append(float(abs(qvel[5] - commands[2])))
+                    heights.append(float(qpos[2]))
+                    peak_effort = max(peak_effort, sim.peak_step_effort)
+                    if not all(np.isfinite(x).all() for x in (qpos, qvel, scales, torque, *joint_targets)):
+                        raise FloatingPointError("Non-finite MuJoCo state or MPC output")
+                    fallen = sim.fallen()
+                    if monitor is not None:
+                        monitor.publish(episode, (step + 1) * control_dt, applied_scales[0].cpu().numpy(),
+                                        commands.tolist())
+                    if step % args.trace_every == 0 or fallen:
+                        trace.write(json.dumps({"episode": episode, "step": step, "sim_time": (step + 1) * control_dt,
+                            "command": commands.tolist(), "qpos": qpos.tolist(), "qvel": qvel.tolist(),
+                            "raw_action": previous_action.tolist(), "scales": scales.tolist(),
+                            "mpc_torque": torque.tolist(), "motor_effort": sim.last_effort.tolist(),
+                            "control_ms": elapsed * 1000, "mpc_ms": bridge.last_solve_ms, "fallen": fallen}) + "\n")
+                    if viewer is not None:
+                        with viewer.lock():
+                            viewer.cam.lookat[:] = sim.data.qpos[sim.root_qadr:sim.root_qadr + 3]
+                        viewer.sync()
+                    if fallen:
+                        reason = "fall"
+                        break
+                    if args.realtime:
+                        remaining = wall_start + (step + 1) * control_dt - perf_counter()
+                        if remaining > 0:
+                            sleep(remaining)
+                steps = len(xy_errors)
+                result = {"episode": episode, "steps": steps, "sim_seconds": steps * control_dt,
+                          "end_reason": reason, "mean_xy_error": float(np.mean(xy_errors)) if steps else None,
+                          "mean_yaw_error": float(np.mean(yaw_errors)) if steps else None,
+                          "min_base_height": min(heights) if steps else None, "peak_motor_effort": peak_effort}
+                report_episodes.append(result)
+                print("[MPX] " + json.dumps(result), flush=True)
+                if closed:
+                    break
+    except BaseException:
+        if monitor is not None:
+            monitor.close()
+        raise
+    finally:
+        if viewer is not None:
+            viewer.close()
+    if not timings:
+        if monitor is not None:
+            monitor.close()
+        raise RuntimeError("No evaluation control steps completed")
+    report = {"simulator": "native_mujoco", "mujoco_version": mujoco.__version__, "device": args.device,
+              "mode": "nominal" if args.nominal else "adaptive_weights", "checkpoint": str(checkpoint),
+              "observation_dim": spec["observation_dim"], **weights.metadata(), "scale_min": weights.scale_min,
+              "action_names": weights.action_names, "scale_names": weights.scale_names,
+              "policy_joint_names": spec["policy_joint_names"], "motor_joint_names": spec["motor"]["joint_names"],
+              "motor_armature": motor["armature"], "motor_armature_source": armature_source,
+              "terrain": str(args.scene) if args.scene else args.terrain, "seed": args.seed,
+              "initial_command": list(args.command), "origin": list(args.origin), "initial_yaw": args.yaw,
+              "rough_height": args.rough_height, "start_height": args.start_height or spec["default_base_height"],
+              "roughness": args.roughness,
+              "stair_height": args.stair_height, "stair_depth": args.stair_depth, "slope_angle": args.slope_angle,
+              "observation_noise": args.observation_noise, "control_dt": control_dt, "physics_dt": physics_dt,
+              "warmup_seconds": warmup_seconds, "warmup_steps": args.warmup, "episodes": report_episodes,
+              "control_mean_ms": float(np.mean(timings)), "control_p95_ms": float(np.percentile(timings, 95)),
+              "mpc_mean_ms": float(np.mean(mpc_times)), "mpc_p95_ms": float(np.percentile(mpc_times, 95)),
+              "deadline_misses": int(np.sum(np.asarray(timings) > 1000 * control_dt)),
+              "mpc_reset_count_including_warmup": bridge.reset_count.tolist(), "trace": str(trace_path),
+              "scale_plot_enabled": monitor is not None,
+              "scale_plot_dropped_samples": monitor.dropped if monitor is not None else 0,
+              "isaac_imported": any(name.startswith(("omni.", "isaacsim")) for name in __import__("sys").modules)}
+    args.output.write_text(json.dumps(report, indent=2) + "\n")
+    print(f"[MPX] Saved {args.output} and {trace_path}; control P95 {report['control_p95_ms']:.2f} ms", flush=True)
+    if monitor is not None:
+        monitor.finish(keep_open=not args.plot_close_on_finish)
+
+
+if __name__ == "__main__":
+    main(parser().parse_args())

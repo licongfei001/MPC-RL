@@ -1,0 +1,14 @@
+# Optional --nominal-weights projects/mpc_rl/config/nominal_weights.yaml
+# Snapshot of config_go2_cen's centroidal costs. Set a zero to a positive baseline here
+# before training if that element should be an active policy-controlled cost.
+# Only pos/rot/vel/omega/grf/q/dq are learned (48 scales).
+pos: [10000.0, 10000.0, 10000.0]
+rot: [1000.0, 1000.0, 1000.0]
+vel: [5000.0, 5000.0, 5000.0]
+omega: [1000.0, 1000.0, 1000.0]
+grf: [0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01]
+q: [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]
+dq: [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]
+# Fixed soft-constraint weights: never scaled by the policy.
+contact: [10000.0, 10000.0, 100000.0, 10000.0, 10000.0, 100000.0, 10000.0, 10000.0, 100000.0, 10000.0, 10000.0, 100000.0]
+inactive_grf: [0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01]

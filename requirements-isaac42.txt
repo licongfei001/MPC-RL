@@ -1,0 +1,12 @@
+# Python 3.10; Isaac Sim 4.2 binary provides torch 2.4.0+cu118.
+# Install using: python -m pip install -r requirements-isaac42.txt
+numpy==1.26.4
+scipy==1.14.1
+jax[cuda12]==0.4.35
+# Newer nvcc wheels are namespace packages incompatible with JAX 0.4.35.
+nvidia-cuda-nvcc-cu12==12.4.131
+mujoco==3.2.7
+mujoco-mjx==3.2.7
+ml-collections==1.1.0
+absl-py==2.5.1
+trajax @ https://codeload.github.com/google/trajax/tar.gz/c94a637c5a397b3d4100153f25b4b165507b5b20#sha256=c4dfcb49023fcef7f7ebb05af4c151233a4ffc09856c0393d4cd5286e5bbe692

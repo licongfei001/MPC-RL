@@ -1,0 +1,90 @@
+"""Real PhysX contract check: inherited settings, history and asynchronous resets."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+os.environ.setdefault("XLA_FLAGS", "--xla_gpu_enable_command_buffer=")
+from mpx_rl.runtime import add_project_args, build_cfg, restore_contract, runner_config, start_app
+
+
+def main(args):
+    import jax
+    import numpy as np
+    import torch
+    from omni.isaac.lab.envs import ManagerBasedRLEnv
+    from omni.isaac.lab_tasks.manager_based.locomotion.velocity.config.go2.rough_env_cfg import UnitreeGo2RoughEnvCfg
+    from mpx_rl.wrapper import CachedRslRlWrapper
+    if args.checkpoint:
+        restore_contract(args)
+    cfg, agent = build_cfg(args)
+    reference = UnitreeGo2RoughEnvCfg()
+    assert cfg.events.to_dict() == reference.events.to_dict()
+    assert cfg.scene.robot.actuators["base_legs"].to_dict() == reference.scene.robot.actuators["base_legs"].to_dict()
+    assert cfg.rewards.to_dict() == reference.rewards.to_dict()
+    if args.terrain == "rough":
+        assert cfg.curriculum.to_dict() == reference.curriculum.to_dict()
+    env = CachedRslRlWrapper(ManagerBasedRLEnv(cfg=cfg))
+    try:
+        term = env.unwrapped.action_manager.get_term("mpc_weights")
+        zero = torch.zeros(env.num_envs, env.num_actions, device=env.device)
+        obs, _ = env.get_observations()
+        before = obs.clone()
+        again, _ = env.get_observations()
+        torch.testing.assert_close(before, again)
+        for _ in range(3):
+            env.step(zero)
+        # Trigger only environment 0's timeout through the normal step path.
+        env.episode_length_buf[0] = env.max_episode_length - 1
+        obs, reward, done, extras = env.step(zero)
+        assert done[0].item() and not done[1:].any().item()
+        assert extras["time_outs"][0].item()
+        # A reset history must repeat the new state, never carry frames from the old episode.
+        manager = env.unwrapped.observation_manager
+        for buffer in manager._group_obs_term_history_buffer["policy"].values():
+            history = buffer.buffer[0]
+            torch.testing.assert_close(history, history[:1].expand_as(history))
+        env.step(zero)
+        counts = term.bridge.reset_count.tolist()
+        assert counts[0] == 2 and all(count == 1 for count in counts[1:])
+        np.testing.assert_allclose(np.array(term.bridge.data.time), [0.02] + [0.1] * (env.num_envs - 1), atol=1e-6)
+        assert torch.isfinite(obs).all().item() and torch.isfinite(reward).all().item()
+        assert term.torque.abs().max().item() <= 25.0001
+        assert env.unwrapped.scene["robot"].data.applied_torque.abs().max().item() <= 23.5001
+        # Verify exported MLP matches the deterministic actor, if a checkpoint is provided.
+        if args.checkpoint:
+            from rsl_rl.runners import OnPolicyRunner
+            runner = OnPolicyRunner(env, runner_config(args, env, agent), log_dir=None, device=args.device)
+            runner.load(str(args.checkpoint.resolve()), load_optimizer=False)
+            scripted = torch.jit.load(str(args.checkpoint.parent / "exported/policy.pt"), map_location=args.device)
+            with torch.inference_mode():
+                torch.testing.assert_close(scripted(obs), runner.get_inference_policy()(obs))
+        report = {"settings_match_reference": True, "history_read_is_idempotent": True,
+                  "timeout_bootstrap_flag_correct": True, "reset_history_cleared": True,
+                  "independent_mpc_reset_counts": counts, "motor_torque_limits_respected": True,
+                  "kinematics_error_m": term.kinematics_error, "num_observations": env.num_obs,
+                  "export_matches_actor": bool(args.checkpoint), "jax_devices": [str(x) for x in jax.devices()]}
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(report, indent=2) + "\n")
+        print("[MPX] " + json.dumps(report), flush=True)
+    finally:
+        env.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_project_args(parser)
+    parser.add_argument("--output", type=Path, default=Path("artifacts/mpc_rl/env_checks.json"))
+    args, app = start_app(parser)
+    try:
+        if args.num_envs < 2 or args.episode_length < 1:
+            raise ValueError("check_env needs >= 2 environments and episode length >= 1 second")
+        main(args)
+    except BaseException:
+        import traceback
+        traceback.print_exc()
+        os._exit(1)
+    finally:
+        app.close()

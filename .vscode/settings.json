@@ -1,0 +1,4 @@
+{
+    "ROS2.distro": "noetic",
+    "git.ignoreLimitWarning": true
+}

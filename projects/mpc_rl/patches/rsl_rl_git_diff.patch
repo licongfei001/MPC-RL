@@ -1,0 +1,22 @@
+--- a/rsl_rl/utils/utils.py
++++ b/rsl_rl/utils/utils.py
+@@ -99,12 +99,16 @@
+         t = repo.head.commit.tree
+         diff_file_name = os.path.join(git_log_dir, f"{repo_name}.diff")
+         # check if the diff file already exists
+-        if os.path.isfile(diff_file_name):
++        diff_exists = os.path.isfile(diff_file_name)
++        if diff_exists and os.path.getsize(diff_file_name) > 0:
+             continue
+         # write the diff file
+         print(f"Storing git diff for '{repo_name}' in: {diff_file_name}")
+-        with open(diff_file_name, "x", encoding="utf-8") as f:
+-            content = f"--- git status ---\n{repo.git.status()} \n\n\n--- git diff ---\n{repo.git.diff(t)}"
++        content = f"--- git status ---\n{repo.git.status()} \n\n\n--- git diff ---\n{repo.git.diff(t)}"
++        # GitPython decodes arbitrary Git output with surrogateescape. Use the
++        # matching encoder to preserve non-UTF-8 bytes from paths or file diffs.
++        # An empty file can be left by an earlier failed write; retry it.
++        with open(diff_file_name, "w" if diff_exists else "x", encoding="utf-8", errors="surrogateescape") as f:
+             f.write(content)
+         # add the file path to the list of files to be uploaded
+         file_paths.append(diff_file_name)

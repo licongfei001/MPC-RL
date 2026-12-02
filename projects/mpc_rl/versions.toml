@@ -1,0 +1,11 @@
+# Source versions used for the validated installation.
+isaac_sim = "4.2.0"
+isaac_lab_tag = "v1.4.1"
+isaac_lab_commit = "a520a883ce996d855cc9d5255d71fd1c1307633f"
+rsl_rl_tag = "v2.2.4"
+rsl_rl_commit = "f80d4750fbdfb62cfdb0c362b7063450f427cf35"
+python = "3.10.22"
+torch = "2.4.0+cu118"
+jax = "0.4.35"
+jaxlib = "0.4.34"
+mujoco = "3.2.7"
