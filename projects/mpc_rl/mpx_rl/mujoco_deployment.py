@@ -145,9 +145,16 @@ def make_model(robot_xml, physics_dt, terrain="flat", seed=42, rough_height=0.06
         meshdir = compiler.attrib.pop("meshdir", "")
         for mesh in root.findall("./asset/mesh"):
             mesh.set("file", str((robot_xml.parent / meshdir / mesh.get("file")).resolve()))
+        asset = root.find("asset")
+        if asset is None:
+            asset = ET.SubElement(root, "asset")
+        ET.SubElement(asset, "texture", name="mpx_floor_grid", type="2d", builtin="checker", mark="edge",
+                      rgb1="0.2 0.3 0.4", rgb2="0.1 0.2 0.3", markrgb="0.8 0.8 0.8", width="300", height="300")
+        ET.SubElement(asset, "material", name="mpx_floor_grid", texture="mpx_floor_grid",
+                      texuniform="true", texrepeat="5 5")
         world = root.find("worldbody")
         ET.SubElement(world, "light", pos="0 0 4", dir="0 0 -1", directional="true")
-        ET.SubElement(world, "geom", name="floor", type="plane", size="0 0 0.1", rgba="0.25 0.3 0.35 1",
+        ET.SubElement(world, "geom", name="floor", type="plane", size="0 0 0.1", material="mpx_floor_grid",
                       friction="0.6 0.005 0.0001")
         if terrain == "rough":
             if len(spawn_origin) != 3 or not all(np.isfinite(x) for x in (*spawn_origin, spawn_yaw)):
@@ -157,7 +164,7 @@ def make_model(robot_xml, physics_dt, terrain="flat", seed=42, rough_height=0.06
             center_y = spawn_origin[1] + 6 * np.sin(spawn_yaw)
             # Resolve smaller bumps as density grows; keep the default 101 grid.
             samples = 2 * int(np.ceil(50 * max(1., roughness))) + 1
-            ET.SubElement(root.find("asset"), "hfield", name="terrain", nrow=str(samples), ncol=str(samples),
+            ET.SubElement(asset, "hfield", name="terrain", nrow=str(samples), ncol=str(samples),
                           size=f"5 5 {rough_height} 0.1")
             ET.SubElement(world, "geom", name="rough_terrain", type="hfield", hfield="terrain",
                           pos=f"{center_x} {center_y} 0",
@@ -191,7 +198,7 @@ def make_model(robot_xml, physics_dt, terrain="flat", seed=42, rough_height=0.06
                 else:
                     vertices.extend([(x0, -half_width, z0), (x0, half_width, z0)])
                 name = f"slope_{side}"
-                ET.SubElement(root.find("asset"), "mesh", name=name,
+                ET.SubElement(asset, "mesh", name=name,
                               vertex=" ".join(str(v) for vertex in vertices for v in vertex))
                 ET.SubElement(world, "geom", name=name, type="mesh", mesh=name,
                               rgba="0.45 0.5 0.4 1", friction="0.6 0.005 0.0001")
