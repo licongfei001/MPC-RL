@@ -114,6 +114,12 @@ bash projects/mpc_rl/scripts/python.sh projects/mpc_rl/scripts/train.py \
 
 `--history 1` 表示当前帧；`--terrain plane` 可做平地消融，此时关闭地形课程。`--small-terrain` 仅缩减地形网格至 4×4，适合联调。完整粗糙地形和课程是默认设置。
 
+`--action-rate linear` 对相邻两步的 MPC 权重 scale 做差、平方并求和。`--action-rate log` 先对两步的 scale 分别取自然对数，再做差、平方并求和。两种模式都在 12 组或 48 个 scale 上求和。
+
+`--action-rate sctr` 固定当前 MPC 的测量状态、参考轨迹和 warm start，在上一时刻的 scale 处仅对 SQP 的输入轨迹 `U`（关节速度和足端力）求方向导数 `D Δs`。在旧权重对应的状态轨迹处，把 MPC 的跟踪权重通过残差对输入的雅可比映射到输入空间，得到 `Wᵤ`，并在全部 `N` 个输入步上计算二次型 `Δsᵀ Dᵀ Wᵤ D Δs`。摩擦屏障仍参与 SQP 求解，二次型使用 MPC 的跟踪权重矩阵。
+
+三种模式的 episode 第一步都与基准 scale `1` 比较。用 `--action-rate-weight -0.01` 设置惩罚系数，启用模式时的默认值为 `-0.01`，对应 SCTR 的 `λ = 0.01`。设为 `0` 可关闭惩罚。新训练省略 `--action-rate` 时默认关闭。续训会读取 checkpoint 的模式和系数，也可以通过命令行调整。
+
 每个训练目录保存 `env.yaml`、`agent.yaml`、`contract.json`、`deployment.json`、TensorBoard 日志、代码 diff、周期 checkpoint 和 `model_final.pt`。`contract.json` 在训练开始时记录 `weight_size`、`weight_param`、`scale_max` 和 actor 输出维数 `num_actions`，以及观测配置、基准权重和控制器签名。回放、续训和部署从 checkpoint 所在目录恢复该配置。部署启动时会检查网络尺寸、观测历史和训练参数是否一致。
 
 ### 用 W&B 查看训练曲线
@@ -218,7 +224,7 @@ bash projects/mpc_rl/scripts/python.sh projects/mpc_rl/scripts/train.py \
 
 参考 Go2 的 DC 电机参数完整保留：23.5 Nm effort/saturation、30 rad/s velocity、25 stiffness、0.5 damping、0 friction。动作层每个子步把电机的位置和速度目标设置为实测值，使电机自身的 PD 误差为零，再将 MPC 前馈与关节反馈之和作为 effort 送入电机，按当前速度限幅。
 
-保留的设置包括基座质量加性随机化 `[-1, 3] kg`、重置位置/yaw、材料分桶、观测噪声、reset 外力事件、速度命令重采样、接触终止、所有奖励项，以及按表现调整地形等级的 curriculum。参考 Go2 原本关闭随机 push；材料摩擦和 reset 外力的若干分布本来是退化区间，沿用原值，没有额外放宽。参考任务没有速度命令课程或电机参数随机化，本项目也没有额外加入。`action_rate_l2` 现在约束权重策略的原始动作变化。
+保留的设置包括基座质量加性随机化 `[-1, 3] kg`、重置位置/yaw、材料分桶、观测噪声、reset 外力事件、速度命令重采样、接触终止、所有奖励项，以及按表现调整地形等级的 curriculum。参考 Go2 原本关闭随机 push；材料摩擦和 reset 外力的若干分布本来是退化区间，沿用原值，没有额外放宽。参考任务没有速度命令课程或电机参数随机化，本项目也没有额外加入。选用 `--action-rate` 时，`action_rate_l2` 记录对应的权重 scale 惩罚。
 
 基座质量随机化作用于真实 PhysX；MPC 使用固定名义多刚体模型，并随关节构型更新质心动量矩阵，让策略面对模型误差。脚部规划沿用 MPX 的步态和落足参考，策略输出用于调整成本权重。
 

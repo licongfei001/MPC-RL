@@ -2,6 +2,7 @@
 
 import json
 import hashlib
+import math
 from pathlib import Path
 
 from .weights import (
@@ -10,6 +11,8 @@ from .weights import (
 )
 
 CRITIC_FUSIONS = ("concat", "split-mlp", "temporal")
+ACTION_RATES = ("linear", "log", "sctr")
+DEFAULT_ACTION_RATE_WEIGHT = -0.01
 
 
 def critic_options(args):
@@ -20,6 +23,22 @@ def critic_options(args):
     if fusion == "temporal" and not trajectories:
         raise ValueError("--critic-fusion temporal requires --critic-mpc-trajectories")
     return fusion, trajectories
+
+
+def action_rate_options(args):
+    mode = getattr(args, "action_rate", None)
+    weight = getattr(args, "action_rate_weight", None)
+    if mode is None:
+        if weight is not None:
+            raise ValueError("--action-rate-weight requires an --action-rate mode")
+        return None, None
+    if mode not in ACTION_RATES:
+        raise ValueError(f"Unknown action rate mode: {mode}")
+    if weight is None:
+        weight = DEFAULT_ACTION_RATE_WEIGHT
+    if not math.isfinite(weight) or weight > 0:
+        raise ValueError("--action-rate-weight must be finite and non-positive")
+    return mode, weight
 
 
 def weight_options(args):
@@ -63,6 +82,9 @@ def build_cfg(args):
     _, trajectories = critic_options(args)
     cfg = Go2MPCEnvCfg(legacy_observations=getattr(args, "legacy_observations", False),
                       critic_mpc_trajectories=trajectories)
+    action_rate, action_rate_weight = action_rate_options(args)
+    if action_rate is not None:
+        cfg.configure_action_rate(action_rate, action_rate_weight)
     agent = Go2MPCPPORunnerCfg()
     cfg.seed = agent.seed = args.seed
     cfg.sim.device = agent.device = args.device
@@ -168,6 +190,7 @@ def contract(args):
         "controller": controller_contract(),
     }
     saved["critic_fusion"], saved["critic_mpc_trajectories"] = critic_options(args)
+    saved["action_rate"], saved["action_rate_weight"] = action_rate_options(args)
     return saved
 
 
@@ -208,6 +231,12 @@ def restore_contract(args):
             raise ValueError(f"{key}={override!r} differs from the checkpoint contract ({value!r})")
         setattr(args, key, value)
     critic_options(args)
+    saved_action_rate = saved.get("action_rate")
+    if getattr(args, "action_rate", None) is None:
+        args.action_rate = saved_action_rate
+    if args.action_rate == saved_action_rate and getattr(args, "action_rate_weight", None) is None:
+        args.action_rate_weight = saved.get("action_rate_weight")
+    action_rate_options(args)
     validate_nominal_diagonals(saved["nominal_diagonals"])
     args.saved_nominal_diagonals = saved["nominal_diagonals"]
     for key in ("history", "height_size", "height_resolution", "terrain",

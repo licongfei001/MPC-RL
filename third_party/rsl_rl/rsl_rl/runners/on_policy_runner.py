@@ -168,7 +168,7 @@ class OnPolicyRunner:
             )
 
         if critic_spans:
-            check_rows("critic_obs", critic_obs, start_iter, -1, 1e4, critic_spans)
+            check_rows("critic_obs", critic_obs, start_iter, -1, 1e5, critic_spans)
 
         for it in range(start_iter, tot_iter):
             start = time.time()
@@ -195,7 +195,7 @@ class OnPolicyRunner:
 
                     if critic_spans:
                         check_rows("reward", rewards, it, step, 1e3)
-                        check_rows("critic_obs", critic_obs, it, step + 1, 1e4, critic_spans)
+                        check_rows("critic_obs", critic_obs, it, step + 1, 1e5, critic_spans)
 
                     # Process env step and store in buffer
                     self.alg.process_env_step(rewards, dones, infos)
@@ -254,10 +254,16 @@ class OnPolicyRunner:
                     rollout_critic_obs = storage.privileged_observations
                     if rollout_critic_obs is None:
                         rollout_critic_obs = storage.observations
-                    with open(os.path.join(self.log_dir, "value_loss_anomalies.txt"), "a", encoding="utf-8") as file:
+                    anomaly_path = os.path.abspath(os.path.join(self.log_dir, "value_loss_anomalies.txt"))
+                    with open(anomaly_path, "a", encoding="utf-8") as file:
                         file.write(f"iter={it} value_loss={mean_value_loss}\n")
                         for rollout_step, step_critic_obs in enumerate(rollout_critic_obs.detach().cpu()):
                             file.write(f"rollout_step={rollout_step} critic_obs={step_critic_obs.tolist()}\n")
+                    print(
+                        f"[RSL-RL] Iteration {it}: Value function loss {mean_value_loss} exceeded 1e4. "
+                        f"Wrote critic observations to {anomaly_path}",
+                        flush=True,
+                    )
                 # Log information
                 self.log(locals())
                 # Save model

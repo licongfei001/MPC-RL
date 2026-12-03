@@ -15,7 +15,8 @@ os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 os.environ.setdefault("XLA_FLAGS", "--xla_gpu_enable_command_buffer=")
 
 from mpx_rl.runtime import (
-    CRITIC_FUSIONS, add_project_args, build_cfg, contract, critic_options, restore_contract, runner_config, start_app,
+    ACTION_RATES, CRITIC_FUSIONS, DEFAULT_ACTION_RATE_WEIGHT, add_project_args, build_cfg, contract, critic_options,
+    restore_contract, runner_config, start_app,
 )
 
 
@@ -122,8 +123,10 @@ if __name__ == "__main__":
     add_project_args(parser)
     parser.add_argument("--max-iterations", type=int, default=10000)
     parser.add_argument("--rollout-steps", type=int)
-    parser.add_argument("--action-rate", choices=("linear", "log", "sctr"),
-                        help="权重更新变化奖励函数")
+    parser.add_argument("--action-rate", choices=ACTION_RATES,
+                        help="MPC scale change penalty (disabled for new runs by default)")
+    parser.add_argument("--action-rate-weight", type=float,
+                        help=f"Non-positive penalty coefficient (default: {DEFAULT_ACTION_RATE_WEIGHT:g} when enabled)")
     parser.add_argument("--log-dir", type=Path, required=True,
                         help="必须在logs下 以特点命名 tb启动的目录是logs")
     parser.add_argument("--critic-fusion", choices=CRITIC_FUSIONS,

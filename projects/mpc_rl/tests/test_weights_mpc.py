@@ -99,6 +99,7 @@ class WeightMpcTest(unittest.TestCase):
         add_project_args(parser)
         args = parser.parse_args(["--history", "3", "--height-size", "0.4", "0.4"])
         args.critic_fusion, args.critic_mpc_trajectories = "temporal", True
+        args.action_rate, args.action_rate_weight = "sctr", -0.2
         saved = contract(args)
         self.assertEqual(saved["controller"]["dynamics_model"], "cen")
         # Fixed penalties are saved/restored too, independently of policy weights.
@@ -110,12 +111,14 @@ class WeightMpcTest(unittest.TestCase):
             args.checkpoint = Path(tmp) / "model.pt"
             args.history, args.height_size = 1, [1.6, 1.0]
             args.critic_fusion, args.critic_mpc_trajectories = None, None
+            args.action_rate, args.action_rate_weight = None, None
             restore_contract(args)
             self.assertEqual(args.history, 3)
             self.assertEqual(args.height_size, [0.4, 0.4])
             self.assertEqual(args.saved_nominal_diagonals, saved["nominal_diagonals"])
             self.assertEqual(args.critic_fusion, "temporal")
             self.assertTrue(args.critic_mpc_trajectories)
+            self.assertEqual((args.action_rate, args.action_rate_weight), ("sctr", -0.2))
             saved["controller"]["model_sha256"] = "different-model"
             path.write_text(json.dumps(saved))
             with self.assertRaises(ValueError):
@@ -249,6 +252,34 @@ class WeightMpcTest(unittest.TestCase):
         torch.testing.assert_close(first, second)
         for key, _ in FIXED_LAYOUT:
             np.testing.assert_array_equal(bridge.data.W[key], jnp.stack([bridge.nominal[key]] * 2))
+
+        # A shared linearization point gives a fourfold penalty for twice the
+        # change, while the control still comes from the updated weights.
+        previous = torch.ones_like(scales)
+        previous[:, 6] = 1.5
+        current = previous.clone()
+        current[:, 6] += torch.tensor([0.125, 0.25], device=device)
+        control = bridge.solve(measured, commands, current, reset_mask, previous_scales=previous)
+        penalty = bridge.scale_sensitivity_cost
+        self.assertTrue(torch.isfinite(penalty).all())
+        self.assertGreater(penalty[0].item(), 0.)
+        torch.testing.assert_close(penalty[1], 4 * penalty[0])
+        bridge.solve(measured, commands, current, reset_mask, previous_scales=current)
+        torch.testing.assert_close(bridge.scale_sensitivity_cost, torch.zeros_like(penalty))
+        torch.testing.assert_close(control, bridge.solve(measured, commands, current, reset_mask))
+
+        def state_only_solve(reference, parameter, weights, state, X, U, V):
+            return X.at[:, 2].add(weights["pos"][2, 2]), U, V
+
+        weights_from_scales = partial(scale_weights, bridge.nominal)
+        unit_scales = jnp.ones(ACTION_DIM)
+        delta_scales = jnp.zeros_like(unit_scales).at[2].set(0.125)
+        weight_update = jax.jvp(weights_from_scales, (unit_scales,), (delta_scales,))
+        data = bridge.mpc.make_data().replace(W=weights_from_scales(unit_scales + delta_scales))
+        command = jnp.array([0.5, 0., 0., 0., 0., 0., cfg.robot_height])
+        with patch.object(bridge.mpc, "_solve", state_only_solve):
+            _, (_, penalty) = bridge.mpc.run(data, bridge.mpc.initial_state, command, weight_update=weight_update)
+        self.assertEqual(float(penalty), 0.0)
 
         # All 48 learned state/input channels affect the actual objective.
         state = bridge.mpc.solver_state(bridge.mpc.initial_state)

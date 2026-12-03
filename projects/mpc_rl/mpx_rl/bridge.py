@@ -29,6 +29,7 @@ class BatchedWeightMPC:
         self.reset_count = torch.zeros(num_envs, dtype=torch.long, device=device)
         self.solve_calls = 0
         self.last_solve_ms = 0.0
+        self.scale_sensitivity_cost = None
         self.return_trajectories = return_trajectories
         self.trajectory_shapes = (initial.X0.shape, (config_go2.N, self.mpc.output_dim))
         self.trajectories = (tuple(torch.zeros((num_envs, *shape), device=device)
@@ -37,35 +38,52 @@ class BatchedWeightMPC:
         def reset_one(data, qpos, qvel, foot, reset):
             return jax.lax.cond(reset, lambda: self.mpc.reset(data, qpos, qvel, foot), lambda: data)
 
-        def solve_one(data, qpos, qvel, foot, command, scales):
+        def weights_from_scales(scales):
+            return scale_weights(self.nominal, scales)
+
+        def solve_one(data, qpos, qvel, foot, command, scales, previous_scales=None):
             measured = (self.mpc.initial_state.at[self.mpc.qpos_slice].set(qpos)
                         .at[self.mpc.qvel_slice].set(qvel).at[self.mpc.foot_slice].set(foot))
             # Commands are body/yaw-frame velocities, as expected by reference_generator.
             inp = jnp.array([command[0], command[1], 0., 0., 0., command[2], config_go2.robot_height])
-            data = data.replace(W=scale_weights(self.nominal, scales))
-            return self.mpc.run(data, measured, inp, return_joint_targets=True,
-                                return_trajectories=return_trajectories)
+            data = data.replace(W=weights_from_scales(scales))
+            weight_update = None
+            if previous_scales is not None:
+                # Propagate Δs into the cost matrices, including zero tangents for fixed costs.
+                weight_update = jax.jvp(weights_from_scales, (previous_scales,), (scales - previous_scales,))
+            data, output = self.mpc.run(data, measured, inp, return_joint_targets=True,
+                                        return_trajectories=return_trajectories, weight_update=weight_update)
+            if previous_scales is not None:
+                control, cost = output
+                output = (control, jnp.where(jnp.any(scales != previous_scales), cost, 0.0))
+            return data, output
 
         self._reset = jax.jit(jax.vmap(reset_one))
         self._solve = jax.jit(jax.vmap(solve_one))
 
-    def solve(self, measurements, commands, scales, reset_mask, *, return_joint_targets=False):
-        """Return feedforward torque, optionally with joint position and velocity targets."""
+    def solve(self, measurements, commands, scales, reset_mask, *, return_joint_targets=False, previous_scales=None):
+        """Return control and populate scale_sensitivity_cost when previous_scales is supplied."""
         started = perf_counter()
         # Keep all producer tensors alive until JAX finishes; exchange stays on GPU.
-        tensors = [x.detach().contiguous() for x in (*measurements, commands, scales, reset_mask)]
-        qpos, qvel, feet, cmd, scale, mask = [jax.dlpack.from_dlpack(x) for x in tensors]
+        inputs = (*measurements, commands, scales, reset_mask)
+        if previous_scales is not None:
+            inputs += (previous_scales,)
+        tensors = [x.detach().contiguous() for x in inputs]
+        qpos, qvel, feet, cmd, scale, mask, *previous = [jax.dlpack.from_dlpack(x) for x in tensors]
         self.data = self._reset(self.data, qpos, qvel, feet, mask)
-        self.data, control = self._solve(self.data, qpos, qvel, feet, cmd, scale)
+        self.data, control = self._solve(self.data, qpos, qvel, feet, cmd, scale, *previous)
+        cost = None
+        if previous_scales is not None:
+            control, cost = control
+        trajectories = None
         if self.return_trajectories:
             control, trajectories = control
         output = control if return_joint_targets else control[0]
+        jax.block_until_ready((output, trajectories, cost))
         if self.return_trajectories:
-            jax.block_until_ready((output, trajectories))
             # Convert only the optional, unshifted outputs. Warm starts stay in JAX.
             self.trajectories = jax.tree_util.tree_map(torch.utils.dlpack.from_dlpack, trajectories)
-        else:
-            jax.block_until_ready(output)
+        self.scale_sensitivity_cost = None if cost is None else torch.utils.dlpack.from_dlpack(cost)
         self.last_solve_ms = (perf_counter() - started) * 1000
         self.reset_count += reset_mask.long()
         self.solve_calls += 1

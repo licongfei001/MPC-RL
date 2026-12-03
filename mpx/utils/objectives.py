@@ -124,6 +124,18 @@ def _centroidal_weights(W):
     )
 
 
+def quadruped_centroidal_input_quadratic(
+    model, mjx_model, contact_id, n_joints, N, W, reference, X, U, dU,
+):
+    """Measure an input perturbation in the MPC's least-squares metric at fixed states."""
+    def residuals(controls):
+        residual = partial(_centroidal_residual, model, mjx_model, contact_id, n_joints, N, reference)
+        return jax.vmap(residual)(X[:-1], controls, jnp.arange(N))
+
+    _, delta = jax.jvp(residuals, (U,), (dU,))
+    return jnp.einsum("ti,ij,tj->", delta, _centroidal_weights(W), delta)
+
+
 def _centroidal_friction(force):
     return 0.5 * force[2::3] - jnp.sqrt(force[::3] ** 2 + force[1::3] ** 2 + 1e-2)
 

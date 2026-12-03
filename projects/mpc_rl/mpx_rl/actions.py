@@ -27,6 +27,7 @@ class MPCWeightAction(ActionTerm):
             raise ValueError(f"Robot layout differs from MPX: joints={names}, feet={feet}")
         self._raw = torch.zeros(env.num_envs, self.action_dim, device=env.device)
         self._scales = torch.ones(env.num_envs, cfg.weight_size, device=env.device)
+        self._previous_scales = torch.ones_like(self._scales)
         self.torque = torch.zeros(env.num_envs, 12, device=env.device)
         self.joint_pos_ref = torch.zeros_like(self.torque)
         self.joint_vel_ref = torch.zeros_like(self.torque)
@@ -47,6 +48,10 @@ class MPCWeightAction(ActionTerm):
     def processed_actions(self):
         return self._scales
 
+    @property
+    def previous_scales(self):
+        return self._previous_scales
+
     def measurements(self):
         data = self._asset.data
         # Lab 1.4 exposes the link-origin velocity with the COM correction applied.
@@ -62,6 +67,7 @@ class MPCWeightAction(ActionTerm):
         if not torch.isfinite(actions).all():
             raise FloatingPointError("Non-finite policy action")
         self._raw.copy_(actions)
+        self._previous_scales.copy_(self._scales)
         if self.cfg.nominal_only:
             self._scales.fill_(1)
         else:
@@ -71,13 +77,19 @@ class MPCWeightAction(ActionTerm):
             self.kinematics_error = self.bridge.validate_kinematics(measured)
             print(f"[MPX] USD/MJCF foot error: {self.kinematics_error:.6f} m", flush=True)
         commands = self._env.command_manager.get_command("base_velocity")
+        previous_scales = None
+        if self.cfg.compute_scale_sensitivity and not self.cfg.nominal_only:
+            previous_scales = self.parameterization.expand(self._previous_scales)
         self.torque, self.joint_pos_ref, self.joint_vel_ref = self.bridge.solve(
             measured, commands, self.parameterization.expand(self._scales), self.pending_reset,
-            return_joint_targets=True,
+            return_joint_targets=True, previous_scales=previous_scales,
         )
-        finite = torch.isfinite(self.torque) & torch.isfinite(self.joint_pos_ref) & torch.isfinite(self.joint_vel_ref)
-        if not finite.all():
-            raise FloatingPointError("Non-finite MPC torque or joint targets")
+        finite = (torch.isfinite(self.torque) & torch.isfinite(self.joint_pos_ref)
+                  & torch.isfinite(self.joint_vel_ref)).all()
+        if previous_scales is not None:
+            finite &= torch.isfinite(self.bridge.scale_sensitivity_cost).all()
+        if not finite:
+            raise FloatingPointError("Non-finite MPC torque, joint targets or scale sensitivity")
         self.pending_reset.zero_()
 
     def apply_actions(self):
@@ -94,6 +106,7 @@ class MPCWeightAction(ActionTerm):
         ids = slice(None) if env_ids is None else env_ids
         self._raw[ids] = 0
         self._scales[ids] = 1
+        self._previous_scales[ids] = 1
         self.torque[ids] = 0
         self.joint_pos_ref[ids] = self._asset.data.joint_pos[ids][:, self.joint_ids]
         self.joint_vel_ref[ids] = self._asset.data.joint_vel[ids][:, self.joint_ids]
@@ -112,3 +125,4 @@ class MPCWeightActionCfg(ActionTermCfg):
     nominal_only: bool = False
     nominal_diagonals: dict[str, list[float]] | None = None
     return_trajectories: bool = False
+    compute_scale_sensitivity: bool = False

@@ -39,6 +39,18 @@ bash projects/mpc_rl/scripts/mujoco.sh --headless \
 
 窗口按键：W/S 调整 vx，A/D 调整 vy，Q/E 调整 yaw rate，空格将命令归零，R 结束当前 episode 并进入下一个。要反复重置可以设置 `--episodes 100`。达到 `--duration`、跌倒、按 R 或关闭窗口都会明确记录结束原因；不会丢弃跌倒数据。默认一个 episode，到期后窗口关闭。
 
+### 无窗口录制视频
+
+```bash
+bash projects/mpc_rl/scripts/mujoco.sh --headless --record-video \
+  --checkpoint logs/go2_centroidal_weights/run1/model_2000.pt \
+  --duration 10 --output logs/go2_centroidal_weights/run1/sim2sim/report.json
+```
+
+视频保存在 checkpoint 目录下自动创建的 `video/` 子目录中。上例生成 `logs/go2_centroidal_weights/run1/video/model_2000.mp4`，报告和控制日志写入 `--output` 指定的目录。镜头跟随机器人，按仿真时间录制所有正式 episode，预热不写入视频。
+
+录制需要支持 H.264 编码的 `ffmpeg`，也可以在部署环境中运行 `python -m pip install imageio-ffmpeg`。Linux 无窗口录制默认使用 EGL。服务器配置了 OSMesa 时，可在命令前加 `MUJOCO_GL=osmesa` 使用软件渲染。
+
 ### 实时查看 policy 的 scale 和实际权重
 
 打开 MuJoCo viewer 时，默认同时打开独立的曲线窗口，无需额外参数：

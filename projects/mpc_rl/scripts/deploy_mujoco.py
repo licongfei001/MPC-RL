@@ -4,6 +4,9 @@ import argparse
 import json
 import math
 import os
+import sys
+from contextlib import nullcontext
+from importlib.util import find_spec
 from pathlib import Path
 from time import perf_counter, sleep
 
@@ -14,7 +17,7 @@ def parser():
     cli.add_argument("--headless", action="store_true")
     cli.add_argument("--device", choices=("cpu", "cuda:0"), default="cpu", help="Policy and MPC device; physics is native CPU MuJoCo")
     cli.add_argument("--nominal", action="store_true", help="Use unit cost scales as an MPC baseline")
-    cli.add_argument("--duration", type=float, default=10.0, help="Maximum simulated seconds per episode")
+    cli.add_argument("--duration", type=float, default=20.0, help="Maximum simulated seconds per episode")
     cli.add_argument("--episodes", type=int, default=1)
     cli.add_argument("--command", type=float, nargs=3, default=(0.2, 0., 0.), metavar=("VX", "VY", "WZ"))
     cli.add_argument("--terrain", choices=("flat", "rough", "stair", "slop", "plane", "slope"), default="flat",
@@ -35,6 +38,8 @@ def parser():
     cli.add_argument("--realtime", action="store_true", help="Pace to simulation time; never skip physics/control steps")
     cli.add_argument("--warmup", type=int, default=3, help="Compile before resetting the evaluation episode")
     cli.add_argument("--output", type=Path, default=Path("artifacts/mpc_rl/mujoco/report.json"))
+    cli.add_argument("--record-video", action="store_true",
+                     help="Save video/<checkpoint stem>.mp4 under the checkpoint directory, including in headless mode")
     cli.add_argument("--trace-every", type=int, default=1, help="Save every Nth control step to JSONL")
     cli.add_argument("--plot-scales", action=argparse.BooleanOptionalAction, default=None,
                      help="Live scale/weight window; enabled by default with the MuJoCo viewer")
@@ -42,6 +47,24 @@ def parser():
     cli.add_argument("--plot-hz", type=float, default=10., help="Wall-clock display refresh rate, independent of control")
     cli.add_argument("--plot-close-on-finish", action="store_true", help="Close charts when evaluation finishes; otherwise retain final curves")
     return cli
+
+
+def _configure_jax_cuda_root():
+    if "CUDA_ROOT" in os.environ:
+        return
+    try:
+        nvcc = find_spec("nvidia.cuda_nvcc")
+    except ImportError:
+        return
+    if nvcc is None or nvcc.origin is not None or not nvcc.submodule_search_locations:
+        return
+
+    # JAX 0.4.35 reads cuda_nvcc.__file__, which is None for newer namespace wheels.
+    for location in nvcc.submodule_search_locations:
+        root = Path(location)
+        if (root / "bin" / "ptxas").is_file() and (root / "nvvm" / "libdevice" / "libdevice.10.bc").is_file():
+            os.environ["CUDA_ROOT"] = str(root)
+            return
 
 
 def main(args):
@@ -58,10 +81,17 @@ def main(args):
         raise ValueError("start-height must be finite and positive")
     if not all(math.isfinite(x) and x > 0 for x in (args.plot_window, args.plot_hz)):
         raise ValueError("plot-window and plot-hz must be finite and positive")
+    if args.record_video:
+        from mpx_rl.video import find_ffmpeg, record_evaluation
+
+        ffmpeg = find_ffmpeg()
+        if args.headless and sys.platform == "linux":
+            os.environ.setdefault("MUJOCO_GL", "egl")
     # Set the backend before importing project modules that allocate JAX arrays.
     os.environ["JAX_PLATFORMS"] = "cpu" if args.device == "cpu" else "cuda"
     os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
     os.environ.setdefault("XLA_FLAGS", "--xla_gpu_enable_command_buffer=")
+    _configure_jax_cuda_root()
     import jax
     import numpy as np
     import torch
@@ -76,6 +106,9 @@ def main(args):
     checkpoint = args.checkpoint.resolve()
     if not checkpoint.is_file():
         raise FileNotFoundError(checkpoint)
+    video_path = checkpoint.parent / "video" / f"{checkpoint.stem}.mp4" if args.record_video else None
+    if video_path is not None and args.output.resolve() == video_path.resolve():
+        raise ValueError("--output and the recorded video must use different paths")
     checkpoint_args = argparse.Namespace(checkpoint=checkpoint)
     saved = restore_contract(checkpoint_args)
     weights = weight_options(checkpoint_args)
@@ -139,6 +172,8 @@ def main(args):
     history = ObservationHistory(spec, args.seed, args.observation_noise)
     report_episodes, timings, mpc_times = [], [], []
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    if video_path is not None:
+        video_path.parent.mkdir(exist_ok=True)
     trace_path = args.output.with_suffix(".jsonl")
     viewer = None
     monitor = None
@@ -171,7 +206,8 @@ def main(args):
             viewer.cam.distance = 2.2
             viewer.cam.elevation = -20
             print("[MPX] W/S: vx, A/D: vy, Q/E: yaw rate, Space: stop, R: end/reset episode", flush=True)
-        with trace_path.open("w") as trace, torch.inference_mode():
+        video = nullcontext() if video_path is None else record_evaluation(ffmpeg, model, video_path, control_dt)
+        with video as record_frame, trace_path.open("w") as trace, torch.inference_mode():
             for episode in range(args.episodes):
                 sim.reset(args.yaw, args.start_height)
                 history.reset()
@@ -219,6 +255,8 @@ def main(args):
                         with viewer.lock():
                             viewer.cam.lookat[:] = sim.data.qpos[sim.root_qadr:sim.root_qadr + 3]
                         viewer.sync()
+                    if record_frame is not None:
+                        record_frame(sim.data, sim.data.xpos[sim.base])
                     if fallen:
                         reason = "fall"
                         break
@@ -266,8 +304,12 @@ def main(args):
               "scale_plot_enabled": monitor is not None,
               "scale_plot_dropped_samples": monitor.dropped if monitor is not None else 0,
               "isaac_imported": any(name.startswith(("omni.", "isaacsim")) for name in __import__("sys").modules)}
+    if video_path is not None:
+        report["video"] = str(video_path)
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     print(f"[MPX] Saved {args.output} and {trace_path}; control P95 {report['control_p95_ms']:.2f} ms", flush=True)
+    if video_path is not None:
+        print(f"[MPX] Saved {video_path}", flush=True)
     if monitor is not None:
         monitor.finish(keep_open=not args.plot_close_on_finish)
 

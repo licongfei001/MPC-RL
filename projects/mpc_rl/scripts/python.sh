@@ -10,7 +10,7 @@ set +u
 source "$mpx_isaac_root/setup_conda_env.sh"
 set -u
 export ISAACLAB_PATH="$mpx_lab_root"
-export PYTHONPATH="$mpx_repo_root/projects/mpc_rl:$mpx_repo_root:$mpx_conda_prefix/lib/python3.10/site-packages:$PYTHONPATH"
+export PYTHONPATH="$mpx_repo_root/third_party/rsl_rl:$mpx_repo_root/projects/mpc_rl:$mpx_repo_root:$mpx_conda_prefix/lib/python3.10/site-packages:$PYTHONPATH"
 export LD_PRELOAD="$mpx_isaac_root/kit/libcarb.so"
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 export XLA_FLAGS="${XLA_FLAGS:---xla_gpu_enable_command_buffer=}"

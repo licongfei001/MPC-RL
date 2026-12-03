@@ -77,6 +77,26 @@ def base_height_l2(env, sensor_cfg, target_height):
     return (base_height - target_height).square()
 
 
+def scale_rate_l2(env):
+    """Sum the squared changes of the MPC weight scales."""
+    term = env.action_manager.get_term("mpc_weights")
+    return (term.processed_actions - term.previous_scales).square().sum(dim=1)
+
+
+def log_scale_rate_l2(env):
+    """Sum the squared changes of the natural log of the MPC weight scales."""
+    term = env.action_manager.get_term("mpc_weights")
+    return (term.processed_actions.log() - term.previous_scales.log()).square().sum(dim=1)
+
+
+def sctr_scale_rate(env):
+    """Weight the predicted MPC trajectory change by the MPC tracking metric."""
+    term = env.action_manager.get_term("mpc_weights")
+    if term.cfg.nominal_only:
+        return torch.zeros_like(term.processed_actions[:, 0])
+    return term.bridge.scale_sensitivity_cost
+
+
 class FootContactForce(ManagerTermBase):
     """Net world-axis normal and tangential terrain force on each foot."""
 
@@ -141,10 +161,10 @@ class Go2MPCEnvCfg(UnitreeGo2RoughEnvCfg):
         self.observations.policy.base_pose = ObsTerm(func=base_pose)
         if not self.legacy_observations:
             self.configure_asymmetric_observations()
-        self.scene.num_envs = 256
+        self.scene.num_envs = 4096
         # Match multi_env_issac.py: 500 Hz physics, 50 Hz MPC/policy.
-        self.sim.dt = 0.002
-        self.decimation = 10
+        self.sim.dt = 0.005
+        self.decimation = 4
         self.sim.render_interval = self.decimation
         self.scene.contact_forces.update_period = self.sim.dt
         self.scene.height_scanner.update_period = self.sim.dt * self.decimation
@@ -156,16 +176,19 @@ class Go2MPCEnvCfg(UnitreeGo2RoughEnvCfg):
         self.scene.sky_light.spawn.texture_file = None
         self.commands.base_velocity.debug_vis = False
         self.rewards.flat_orientation_l2.weight = -2.5
-        self.rewards.base_height_l2 = RewTerm(
-            func=base_height_l2,
-            weight=-1.0,
-            params={"sensor_cfg": SceneEntityCfg("height_scanner"), "target_height": 0.35},
-        )
+        self.rewards.dof_acc_l2.weight = 0.0
+        self.rewards.dof_torques_l2.weight = 0.0
+        self.scene.robot.init_state.pos = (0.0, 0.0, 0.33)
+        # self.rewards.base_height_l2 = RewTerm(
+        #     func=base_height_l2,
+        #     weight=-1.5,
+        #     params={"sensor_cfg": SceneEntityCfg("height_scanner"), "target_height": 0.33},
+        # )
         air_time_reward = self.rewards.feet_air_time
         air_time_reward.func = feet_air_time
         air_time_reward.params.pop("threshold")
         air_time_reward.params["target_air_time"] = (1.0 - config_go2_cen.duty_factor) / config_go2_cen.step_freq
-        self.rewards.feet_air_time.weight=0.01
+        self.rewards.feet_air_time.weight=0.25
         self.rewards.action_rate_l2.weight = 0.0
         self.rewards.undesired_contacts = RewTerm(
             func=undesired_contacts,
@@ -178,6 +201,12 @@ class Go2MPCEnvCfg(UnitreeGo2RoughEnvCfg):
                 "threshold":1.0,
             },
         )
+
+    def configure_action_rate(self, mode, weight):
+        term = self.rewards.action_rate_l2
+        term.func = {"linear": scale_rate_l2, "log": log_scale_rate_l2, "sctr": sctr_scale_rate}[mode]
+        term.weight = weight
+        self.actions.mpc_weights.compute_scale_sensitivity = mode == "sctr" and weight != 0.0
 
     def configure_asymmetric_observations(self):
         policy = self.observations.policy

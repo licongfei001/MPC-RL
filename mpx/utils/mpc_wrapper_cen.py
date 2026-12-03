@@ -132,11 +132,15 @@ class CentroidalMPCWrapper(BaseMPCWrapper):
 
         return jax.vmap(output)(X[:-1], U, parameter[:self.config.N, :self.config.n_contact])
 
-    def run(self, data, x0, input, contact=None, *, return_joint_targets=False, return_trajectories=False):
+    def run(self, data, x0, input, contact=None, *, return_joint_targets=False, return_trajectories=False,
+            weight_update=None):
         """Optionally pair the control with unshifted `(X, Y)` from this solve.
 
         Y contains 6 base and 12 joint velocities, 12 foot positions, and 12
         stance-masked foot forces per stage. Invalid plans yield zero trajectories.
+        With weight_update=(previous_weights, delta_weights), also return the
+        quadratic cost of the SQP input change linearized at the previous
+        weights with the current MPC problem held fixed.
         """
         contact = self.default_contact if contact is None else jnp.asarray(contact)
         current_time = data.time + jnp.asarray(1 / self.mpc_frequency, dtype=data.time.dtype)
@@ -159,9 +163,28 @@ class CentroidalMPCWrapper(BaseMPCWrapper):
             jnp.zeros((self.config.N, self.config.n_joints)), reference['grf'][:-1],
         ], axis=1)
         initial_U = jnp.where(data.time == 0, support_U, data.U0)
-        X, U, V = self._solve(
-            reference, parameter, data.W, state, data.X0, initial_U, data.V0,
-        )
+
+        def solve(weights):
+            return self._solve(reference, parameter, weights, state, data.X0, initial_U, data.V0)
+
+        if weight_update is not None:
+            previous_weights, delta_weights = weight_update
+
+            def solve_inputs(weights):
+                X, U, V = solve(weights)
+                return U, (X, V)
+
+            prev_U, dU, (prev_X, prev_V) = jax.jvp(
+                solve_inputs, (previous_weights,), (delta_weights,), has_aux=True,
+            )
+            sensitivity_cost = objectives.quadruped_centroidal_input_quadratic(
+                self.model, self.mjx_model, self.contact_id, self.config.n_joints, self.config.N,
+                previous_weights, reference, prev_X, prev_U, dU,
+            )
+            prev_valid = jnp.all(jnp.isfinite(prev_X)) & jnp.all(jnp.isfinite(prev_U)) & jnp.all(jnp.isfinite(prev_V))
+            sensitivity_cost = jnp.where(prev_valid, sensitivity_cost, jnp.nan)
+
+        X, U, V = solve(data.W)
         valid = jnp.all(jnp.isfinite(X)) & jnp.all(jnp.isfinite(U)) & jnp.all(jnp.isfinite(V))
         X, U, V = jax.lax.cond(
             valid, lambda: (X, U, V),
@@ -196,6 +219,8 @@ class CentroidalMPCWrapper(BaseMPCWrapper):
             control = (tau, next_state[7:7 + n_joints], U[0, :n_joints])
         if return_trajectories:
             control = (control, trajectories)
+        if weight_update is not None:
+            control = (control, sensitivity_cost)
         return data, control
 
 
