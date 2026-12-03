@@ -11,7 +11,7 @@ from .weights import (
 )
 
 CRITIC_FUSIONS = ("concat", "split-mlp", "temporal")
-ACTION_RATES = ("linear", "log", "sctr")
+ACTION_RATES = ("linear", "log", "sctr", "sctr-reg")
 DEFAULT_ACTION_RATE_WEIGHT = -0.01
 
 

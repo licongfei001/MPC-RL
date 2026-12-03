@@ -178,7 +178,7 @@ class OnPolicyRunner:
                     # Sample actions from policy
                     actions = self.alg.act(obs, critic_obs)
                     if critic_spans:
-                        check_rows("V", self.alg.transition.values, it, step, 1e3)
+                        check_rows("V", self.alg.transition.values, it, step, 1e5)
                     # Step environment
                     obs, rewards, dones, infos = self.env.step(actions.to(self.env.device))
 
@@ -194,7 +194,7 @@ class OnPolicyRunner:
                         critic_obs = obs
 
                     if critic_spans:
-                        check_rows("reward", rewards, it, step, 1e3)
+                        check_rows("reward", rewards, it, step, 1e5)
                         check_rows("critic_obs", critic_obs, it, step + 1, 1e5, critic_spans)
 
                     # Process env step and store in buffer

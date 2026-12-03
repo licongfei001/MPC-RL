@@ -97,6 +97,12 @@ def sctr_scale_rate(env):
     return term.bridge.scale_sensitivity_cost
 
 
+def sctr_reg_scale_rate(env):
+    """Normalize the nonnegative SCTR cost before applying its reward weight."""
+    cost = sctr_scale_rate(env)
+    return cost / (1.0 + cost)
+
+
 class FootContactForce(ManagerTermBase):
     """Net world-axis normal and tangential terrain force on each foot."""
 
@@ -204,9 +210,14 @@ class Go2MPCEnvCfg(UnitreeGo2RoughEnvCfg):
 
     def configure_action_rate(self, mode, weight):
         term = self.rewards.action_rate_l2
-        term.func = {"linear": scale_rate_l2, "log": log_scale_rate_l2, "sctr": sctr_scale_rate}[mode]
+        term.func = {
+            "linear": scale_rate_l2,
+            "log": log_scale_rate_l2,
+            "sctr": sctr_scale_rate,
+            "sctr-reg": sctr_reg_scale_rate,
+        }[mode]
         term.weight = weight
-        self.actions.mpc_weights.compute_scale_sensitivity = mode == "sctr" and weight != 0.0
+        self.actions.mpc_weights.compute_scale_sensitivity = mode in ("sctr", "sctr-reg") and weight != 0.0
 
     def configure_asymmetric_observations(self):
         policy = self.observations.policy

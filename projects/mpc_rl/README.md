@@ -118,7 +118,9 @@ bash projects/mpc_rl/scripts/python.sh projects/mpc_rl/scripts/train.py \
 
 `--action-rate sctr` 固定当前 MPC 的测量状态、参考轨迹和 warm start，在上一时刻的 scale 处仅对 SQP 的输入轨迹 `U`（关节速度和足端力）求方向导数 `D Δs`。在旧权重对应的状态轨迹处，把 MPC 的跟踪权重通过残差对输入的雅可比映射到输入空间，得到 `Wᵤ`，并在全部 `N` 个输入步上计算二次型 `Δsᵀ Dᵀ Wᵤ D Δs`。摩擦屏障仍参与 SQP 求解，二次型使用 MPC 的跟踪权重矩阵。
 
-三种模式的 episode 第一步都与基准 scale `1` 比较。用 `--action-rate-weight -0.01` 设置惩罚系数，启用模式时的默认值为 `-0.01`，对应 SCTR 的 `λ = 0.01`。设为 `0` 可关闭惩罚。新训练省略 `--action-rate` 时默认关闭。续训会读取 checkpoint 的模式和系数，也可以通过命令行调整。
+`--action-rate sctr-reg` 沿用 SCTR 的二次型 `q = Δsᵀ Dᵀ Wᵤ D Δs`，先用 `q / (1 + q)` 将它归一化，再乘惩罚系数 `-λ`。该映射逐环境计算，归一化值随 `q` 增大趋近于 `1`。
+
+所有模式的 episode 第一步都与基准 scale `1` 比较。用 `--action-rate-weight -0.01` 设置惩罚系数，启用模式时的默认值为 `-0.01`，对应 `λ = 0.01`。设为 `0` 可关闭惩罚。新训练省略 `--action-rate` 时默认关闭。续训会读取 checkpoint 的模式和系数，也可以通过命令行调整。
 
 每个训练目录保存 `env.yaml`、`agent.yaml`、`contract.json`、`deployment.json`、TensorBoard 日志、代码 diff、周期 checkpoint 和 `model_final.pt`。`contract.json` 在训练开始时记录 `weight_size`、`weight_param`、`scale_max` 和 actor 输出维数 `num_actions`，以及观测配置、基准权重和控制器签名。回放、续训和部署从 checkpoint 所在目录恢复该配置。部署启动时会检查网络尺寸、观测历史和训练参数是否一致。
 
