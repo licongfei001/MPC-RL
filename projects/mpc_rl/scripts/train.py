@@ -58,6 +58,8 @@ def main(args, app):
         agent.max_iterations = args.max_iterations
     if args.rollout_steps is not None:
         agent.num_steps_per_env = args.rollout_steps
+    if args.entropy_coef is not None:
+        agent.algorithm.entropy_coef = args.entropy_coef
     if agent.max_iterations < 1 or agent.num_steps_per_env < 2:
         raise ValueError("Need >= 1 iteration and >= 2 rollout steps")
     if args.num_envs * agent.num_steps_per_env < agent.algorithm.num_mini_batches:
@@ -123,6 +125,8 @@ if __name__ == "__main__":
     add_project_args(parser)
     parser.add_argument("--max-iterations", type=int, default=10000)
     parser.add_argument("--rollout-steps", type=int)
+    parser.add_argument("--entropy-coef", type=float,
+                        help="PPO entropy bonus coefficient (default: 0)")
     parser.add_argument("--action-rate", choices=ACTION_RATES,
                         help="MPC scale change penalty (disabled for new runs by default)")
     parser.add_argument("--action-rate-weight", type=float,

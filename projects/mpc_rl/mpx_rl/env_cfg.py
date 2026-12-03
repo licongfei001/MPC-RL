@@ -98,9 +98,9 @@ def sctr_scale_rate(env):
 
 
 def sctr_reg_scale_rate(env):
-    """Normalize the nonnegative SCTR cost before applying its reward weight."""
+    """Normalize SCTR costs by their L2 norm across environments."""
     cost = sctr_scale_rate(env)
-    return cost / (1.0 + cost)
+    return cost / (1.0 + torch.linalg.vector_norm(cost))
 
 
 class FootContactForce(ManagerTermBase):
@@ -183,7 +183,7 @@ class Go2MPCEnvCfg(UnitreeGo2RoughEnvCfg):
         self.commands.base_velocity.debug_vis = False
         self.rewards.flat_orientation_l2.weight = -2.5
         self.rewards.dof_acc_l2.weight = 0.0
-        self.rewards.dof_torques_l2.weight = 0.0
+        # self.rewards.dof_torques_l2.weight = 0.0
         self.scene.robot.init_state.pos = (0.0, 0.0, 0.33)
         # self.rewards.base_height_l2 = RewTerm(
         #     func=base_height_l2,
@@ -251,3 +251,4 @@ class Go2MPCPPORunnerCfg(UnitreeGo2RoughPPORunnerCfg):
     def __post_init__(self):
         super().__post_init__()
         self.policy.init_noise_std = 0.3
+        self.algorithm.entropy_coef = 0.0

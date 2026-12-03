@@ -53,7 +53,7 @@ u_ref = jnp.zeros(m)  # Reference controls (concatenated torques)
 
 # # Cost matrices (diagonal matrices created using jnp.diag)
 # Qp    = jnp.diag(jnp.array([1e4, 1e4, 1e4]))  # Cost matrix for position
-# Qrot  = jnp.diag(jnp.array([1000, 1000, 10]))  # Cost matrix for rotation
+# Qrot  = jnp.diag(jnp.array([1000, 1000, 1000]))  # Cost matrix for rotation
 # Qq    = jnp.diag(jnp.ones(n_joints)) * 1e-1 # Cost matrix for joint angles
 # Qdp   = jnp.diag(jnp.array([1, 1, 1])) * 5e3  # Cost matrix for position derivatives
 # Qomega= jnp.diag(jnp.array([1, 1, 1])) * 1e3  # Cost matrix for angular velocity
