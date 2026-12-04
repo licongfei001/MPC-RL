@@ -60,6 +60,8 @@ def main(args, app):
         agent.num_steps_per_env = args.rollout_steps
     if args.entropy_coef is not None:
         agent.algorithm.entropy_coef = args.entropy_coef
+    if args.istd is not None:
+        agent.policy.init_noise_std = args.istd
     if agent.max_iterations < 1 or agent.num_steps_per_env < 2:
         raise ValueError("Need >= 1 iteration and >= 2 rollout steps")
     if args.num_envs * agent.num_steps_per_env < agent.algorithm.num_mini_batches:
@@ -123,10 +125,14 @@ def main(args, app):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     add_project_args(parser)
+    parser.add_argument("--initial-weight", choices=("ones", "nominal"), default="ones",
+                        help="MPC baseline for new training (default: ones; --nominal-weights overrides it)")
     parser.add_argument("--max-iterations", type=int, default=10000)
     parser.add_argument("--rollout-steps", type=int)
     parser.add_argument("--entropy-coef", type=float,
                         help="PPO entropy bonus coefficient (default: 0)")
+    parser.add_argument("--istd", type=float,
+                        help="PPO mean std (default: 0.3)")
     parser.add_argument("--action-rate", choices=ACTION_RATES,
                         help="MPC scale change penalty (disabled for new runs by default)")
     parser.add_argument("--action-rate-weight", type=float,

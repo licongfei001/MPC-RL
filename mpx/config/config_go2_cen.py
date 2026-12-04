@@ -51,19 +51,21 @@ leg_slice = foot_slice
 # Reference torques and controls (using n_joints)
 u_ref = jnp.zeros(m)  # Reference controls (concatenated torques)
 
-# # Cost matrices (diagonal matrices created using jnp.diag)
-# Qp    = jnp.diag(jnp.array([1e4, 1e4, 1e4]))  # Cost matrix for position
-# Qrot  = jnp.diag(jnp.array([1000, 1000, 1000]))  # Cost matrix for rotation
-# Qq    = jnp.diag(jnp.ones(n_joints)) * 1e-1 # Cost matrix for joint angles
-# Qdp   = jnp.diag(jnp.array([1, 1, 1])) * 5e3  # Cost matrix for position derivatives
-# Qomega= jnp.diag(jnp.array([1, 1, 1])) * 1e3  # Cost matrix for angular velocity
-# Qdq   = jnp.diag(jnp.ones(n_joints)) * 1e-1  # Cost matrix for joint angle derivatives
-# Qtau  = jnp.diag(jnp.ones(n_joints)) * 1e-1  # Cost matrix for torques
-# Q_grf = jnp.diag(jnp.ones(3*n_contact)) * 1e-2  # Cost matrix for ground reaction forces
 
-# # For the leg contact cost, repeat the unit cost for each contact point.
-# Qleg = jnp.diag(jnp.tile(jnp.array([1e4,1e4,1e5]),n_contact))
+## Around Nominal Weights
+W_NOMINAL = {
+    "pos": jnp.eye(3) * 1e4,
+    "rot": jnp.eye(3) * 1e3,
+    "q": jnp.eye(n_joints) * 1e-1,
+    "vel": jnp.eye(3) * 5e3,
+    "omega": jnp.eye(3) * 1e3,
+    "dq": jnp.eye(n_joints) * 1e-1,
+    "contact": jnp.diag(jnp.tile(jnp.array([1e4, 1e4, 1e5]), n_contact)),
+    "tau": jnp.eye(n_joints) * 1e-1,
+    "grf": jnp.eye(3 * n_contact) * 1e-2,
+}
 
+## From One
 Qp    = jnp.diag(jnp.array([1, 1, 1]))  # Cost matrix for position
 Qrot  = jnp.diag(jnp.array([1, 1, 1]))  # Cost matrix for rotation
 Qq    = jnp.diag(jnp.ones(n_joints)) # Cost matrix for joint angles

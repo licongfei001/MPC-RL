@@ -158,7 +158,8 @@ def nominal_diagonals(args):
     else:
         import numpy as np
         from mpx.config import config_go2_cen as config_go2
-        matrices = nominal_matrices(config_go2.W)
+        initial_weight = getattr(args, "initial_weight", "ones")
+        matrices = nominal_matrices(config_go2.W_NOMINAL if initial_weight == "nominal" else config_go2.W)
         values = {key: np.diag(matrices[key]).tolist() for key, _ in WEIGHT_LAYOUT}
     validate_nominal_diagonals(values)
     return values
