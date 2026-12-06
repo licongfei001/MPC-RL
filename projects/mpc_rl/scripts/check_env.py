@@ -7,7 +7,7 @@ from pathlib import Path
 
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 os.environ.setdefault("XLA_FLAGS", "--xla_gpu_enable_command_buffer=")
-from mpx_rl.runtime import add_project_args, build_cfg, restore_contract, runner_config, start_app
+from mpx_rl.runtime import add_project_args, build_cfg, restore_contract, runner_config, selected_terrain_types, start_app
 
 
 def main(args):
@@ -21,11 +21,26 @@ def main(args):
         restore_contract(args)
     cfg, agent = build_cfg(args)
     reference = UnitreeGo2RoughEnvCfg()
-    assert cfg.events.to_dict() == reference.events.to_dict()
-    assert cfg.scene.robot.actuators["base_legs"].to_dict() == reference.scene.robot.actuators["base_legs"].to_dict()
-    assert cfg.rewards.to_dict() == reference.rewards.to_dict()
-    if args.terrain == "rough":
-        assert cfg.curriculum.to_dict() == reference.curriculum.to_dict()
+    events = cfg.events.to_dict()
+    assert (events.pop("push_robot") is not None) == bool(args.push)
+    assert events == {key: value for key, value in reference.events.to_dict().items() if key != "push_robot"}
+    assert (getattr(cfg.curriculum, "push_strength", None) is not None) == bool(args.push)
+    actuator = cfg.scene.robot.actuators["base_legs"].to_dict()
+    reference_actuator = reference.scene.robot.actuators["base_legs"].to_dict()
+    assert all(actuator[key] == value for key, value in reference_actuator.items() if key != "armature")
+    rewards = cfg.rewards.to_dict()
+    adjusted_rewards = {"flat_orientation_l2", "feet_air_time", "action_rate_l2", "undesired_contacts"}
+    assert all(rewards[key] == value for key, value in reference.rewards.to_dict().items()
+               if key not in adjusted_rewards)
+    terrain_types = selected_terrain_types(args)
+    if terrain_types:
+        generator = cfg.scene.terrain.terrain_generator
+        assert cfg.scene.terrain.terrain_type == "generator"
+        assert tuple(generator.sub_terrains) == ("plane", *terrain_types)
+        assert generator.curriculum and cfg.curriculum.terrain_levels is not None
+    else:
+        assert cfg.scene.terrain.terrain_type == "plane"
+        assert cfg.curriculum.terrain_levels is None
     env = CachedRslRlWrapper(ManagerBasedRLEnv(cfg=cfg))
     try:
         term = env.unwrapped.action_manager.get_term("mpc_weights")

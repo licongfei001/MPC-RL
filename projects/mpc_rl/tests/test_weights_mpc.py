@@ -20,7 +20,10 @@ from mpx_rl.weights import (ACTION_DIM, ACTION_NAMES, FIXED_LAYOUT, LAYOUT, WEIG
                             WeightParameterization, actions_to_scales, nominal_matrices, scale_weights,
                             validate_nominal_diagonals, validate_scale_bounds)
 from mpx_rl.bridge import BatchedWeightMPC
-from mpx_rl.runtime import add_project_args, contract, nominal_diagonals, restore_contract, weight_options
+from mpx_rl.runtime import (
+    OPTIONAL_TERRAINS, add_project_args, contract, nominal_diagonals, restore_contract, selected_terrain_types,
+    weight_options,
+)
 
 
 class WeightMpcTest(unittest.TestCase):
@@ -140,6 +143,34 @@ class WeightMpcTest(unittest.TestCase):
                 path.write_text(json.dumps(saved))
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     restore_contract(args)
+
+    def test_terrain_and_push_flags_round_trip_and_allow_checkpoint_overrides(self):
+        parser = argparse.ArgumentParser()
+        add_project_args(parser)
+        defaults = parser.parse_args([])
+        self.assertEqual(selected_terrain_types(defaults), ())
+        self.assertFalse(defaults.push)
+        saved = contract(parser.parse_args(["--boxes", "--random-rough", "--boxes", "--push"]))
+        self.assertEqual(saved["terrain_types"], ["boxes", "random_rough"])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "contract.json"
+            path.write_text(json.dumps(saved))
+            checkpoint = ["--checkpoint", str(path.with_name("model.pt"))]
+            args = parser.parse_args(checkpoint)
+            restore_contract(args)
+            self.assertEqual(selected_terrain_types(args), ("boxes", "random_rough"))
+            self.assertTrue(args.push)
+            override = parser.parse_args([*checkpoint, "--pyramid-stairs-inv", "--no-push"])
+            restore_contract(override)
+            self.assertEqual(selected_terrain_types(override), ("pyramid_stairs_inv",))
+            self.assertFalse(override.push)
+
+            del saved["terrain_types"], saved["push"]
+            path.write_text(json.dumps(saved))
+            legacy = parser.parse_args(checkpoint)
+            restore_contract(legacy)
+            self.assertEqual(selected_terrain_types(legacy), OPTIONAL_TERRAINS)
+            self.assertFalse(legacy.push)
 
     def test_checkpoint_restores_weight_parameterization_and_legacy_asymmetric_bounds(self):
         parser = argparse.ArgumentParser()

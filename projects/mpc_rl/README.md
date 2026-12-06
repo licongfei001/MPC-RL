@@ -112,7 +112,9 @@ bash projects/mpc_rl/scripts/python.sh projects/mpc_rl/scripts/train.py \
   --log-dir logs/go2_centroidal_weights/history3
 ```
 
-`--history 1` 表示当前帧；`--terrain plane` 可做平地消融，此时关闭地形课程。`--small-terrain` 仅缩减地形网格至 4×4，适合联调。完整粗糙地形和课程是默认设置。
+`--history 1` 表示当前帧。默认训练使用平地。可组合 `--boxes`、`--random-rough`、`--pyramid-stairs`、`--pyramid-stairs-inv`、`--hf-pyramid-slope` 和 `--hf-pyramid-slope-inv`，把选中的地形与平地一起加入地形课程。`--terrain rough` 一次开启全部，`--small-terrain` 将难度行数缩减到 4，并为每种地形保留列。
+
+`--push` 开启推扰课程，随机间隔 1–3 秒给基座水平速度加一个扰动。每轴扰动上限随控制步数从 0 增到 0.2 m/s，25,000 步到达上限。地形选择和推扰开关会保存到 `contract.json`，续训和回放默认读取这些值，也可通过地形开关、`--terrain plane` 或 `--no-push` 覆盖。
 
 `--action-rate linear` 对相邻两步的 MPC 权重 scale 做差、平方并求和。`--action-rate log` 先对两步的 scale 分别取自然对数，再做差、平方并求和。两种模式都在 12 组或 48 个 scale 上求和。
 

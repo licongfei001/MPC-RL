@@ -27,6 +27,8 @@ def main(args, app):
     if args.clean:
         cfg.observations.policy.enable_corruption = False
         cfg.events.base_external_force_torque = None
+        cfg.events.push_robot = None
+        cfg.curriculum.push_strength = None
     env = CachedRslRlWrapper(ManagerBasedRLEnv(cfg=cfg))
     try:
         if args.checkpoint is not None:

@@ -23,11 +23,11 @@ def check(args):
     if args.checkpoint is None:
         raise ValueError("--checkpoint is required")
     restore_contract(args)
+    args.num_envs = 1
+    args.terrain = "plane"
+    args.terrain_types = None
+    args.push = False
     cfg, _ = build_cfg(args)
-    cfg.scene.num_envs = 1
-    cfg.scene.terrain.terrain_type = "plane"
-    cfg.scene.terrain.terrain_generator = None
-    cfg.curriculum.terrain_levels = None
     cfg.observations.policy.enable_corruption = False
     env = CachedRslRlWrapper(ManagerBasedRLEnv(cfg=cfg))
     try:

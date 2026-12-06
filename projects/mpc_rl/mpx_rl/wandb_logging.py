@@ -6,6 +6,8 @@ from urllib.parse import urlsplit
 from rsl_rl.runners import OnPolicyRunner
 from torch.utils.tensorboard import SummaryWriter
 
+from .runtime import selected_terrain_types
+
 
 def _configure_wandb_proxy():
     proxy = os.getenv("MPX_WANDB_PROXY", "").strip()
@@ -33,6 +35,7 @@ def start_wandb(args, agent_cfg, log_dir):
             raise
         raise RuntimeError("Install the W&B SDK with -m pip install -r projects/mpc_rl/requirements.txt") from exc
 
+    terrain_types = selected_terrain_types(args)
     return wandb.init(
         project=args.wandb_project or os.getenv("WANDB_PROJECT") or agent_cfg["experiment_name"],
         entity=args.wandb_entity,
@@ -41,7 +44,9 @@ def start_wandb(args, agent_cfg, log_dir):
         config={
             "agent": agent_cfg,
             "num_envs": args.num_envs,
-            "terrain": args.terrain,
+            "terrain": "rough" if terrain_types else "plane",
+            "terrain_types": ["plane", *terrain_types],
+            "push": bool(args.push),
             "history": args.history,
         },
         save_code=False,

@@ -16,9 +16,43 @@ from omni.isaac.lab_tasks.manager_based.locomotion.velocity.config.go2.agents.rs
 from mpx.config import config_go2_cen
 from omni.isaac.lab.envs.mdp import undesired_contacts
 
+from omni.isaac.lab.envs import mdp
+from omni.isaac.lab.managers import CurriculumTermCfg, EventTermCfg
+from omni.isaac.lab.terrains import MeshPlaneTerrainCfg
+from omni.isaac.lab.terrains.height_field import hf_terrains
+from omni.isaac.lab_tasks.manager_based.locomotion.velocity.mdp.curriculums import terrain_levels_vel
+
 from .actions import FOOT_NAMES, MPCWeightActionCfg
 from .actuation import go2_joint_armature
 from .contact import sum_contact_patches
+
+
+def random_rough_curriculum(difficulty, cfg):
+    """Increase the number of available rough-terrain height steps with difficulty."""
+    low, high = cfg.noise_range
+    steps = round(difficulty * (high - low) / cfg.noise_step)
+    scaled_cfg = cfg.replace(noise_range=(low, low + steps * cfg.noise_step))
+    return hf_terrains.random_uniform_terrain(difficulty, scaled_cfg)
+
+
+def rotating_terrain_levels(env, env_ids):
+    """Visit every terrain over successive episodes when there are fewer robots than types."""
+    mean_level = terrain_levels_vel(env, env_ids)
+    terrain = env.scene.terrain
+    columns = terrain.terrain_types[env_ids]
+    next_columns = (columns + 1) % terrain.cfg.terrain_generator.num_cols
+    columns = torch.where(env.episode_length_buf[env_ids] > 0, next_columns, columns)
+    terrain.terrain_types[env_ids] = columns
+    terrain.env_origins[env_ids] = terrain.terrain_origins[terrain.terrain_levels[env_ids], columns]
+    return mean_level
+
+
+def push_strength(env, env_ids):
+    """Ramp the horizontal velocity impulse to 0.2 m/s over 25,000 control steps."""
+    limit = 0.2 * min(env.common_step_counter / 25_000, 1.0)
+    push = env.event_manager.get_term_cfg("push_robot")
+    push.params["velocity_range"] = {"x": (-limit, limit), "y": (-limit, limit)}
+    return limit
 
 
 def base_pose(env):
@@ -181,7 +215,7 @@ class Go2MPCEnvCfg(UnitreeGo2RoughEnvCfg):
         self.scene.terrain.visual_material = sim_utils.PreviewSurfaceCfg(diffuse_color=(0.25, 0.3, 0.25))
         self.scene.sky_light.spawn.texture_file = None
         self.commands.base_velocity.debug_vis = False
-        self.rewards.flat_orientation_l2.weight = -2.5
+        self.rewards.flat_orientation_l2.weight = 0.0
         self.rewards.dof_acc_l2.weight = 0.0
         # self.rewards.dof_torques_l2.weight = 0.0
         self.scene.robot.init_state.pos = (0.0, 0.0, 0.33)
@@ -207,6 +241,61 @@ class Go2MPCEnvCfg(UnitreeGo2RoughEnvCfg):
                 "threshold":1.0,
             },
         )
+
+    def configure_terrain(self, terrain_types, small_terrain):
+        terrain = self.scene.terrain
+        if not terrain_types:
+            terrain.terrain_type = "plane"
+            terrain.terrain_generator = None
+            self.curriculum.terrain_levels = None
+            return
+
+        generator = terrain.terrain_generator
+        generator.sub_terrains = {
+            "plane": MeshPlaneTerrainCfg(),
+            **{name: generator.sub_terrains[name] for name in terrain_types},
+        }
+        for sub_terrain in generator.sub_terrains.values():
+            sub_terrain.proportion = 1.0
+
+        if "boxes" in terrain_types:
+            generator.size = (8.5, 8.5)
+            boxes = generator.sub_terrains["boxes"]
+            boxes.grid_width = 1.0
+            boxes.grid_height_range = (0.0, 0.015)
+            boxes.holes = False
+            boxes.platform_width = 2.0
+
+        if "random_rough" in terrain_types:
+            rough = generator.sub_terrains["random_rough"]
+            rough.noise_range = (0.0, 0.015)
+            rough.noise_step = 0.005
+            rough.function = random_rough_curriculum
+
+        for name in ("hf_pyramid_slope", "hf_pyramid_slope_inv"):
+            if name in terrain_types:
+                generator.sub_terrains[name].slope_range = (0.0, 0.1)
+
+        if small_terrain:
+            generator.num_rows = 4
+            generator.num_cols = 4
+        # Isaac Lab assigns whole columns by proportion. Reserve equal room for every type.
+        num_types = len(generator.sub_terrains)
+        max_cols = min(generator.num_cols, self.scene.num_envs)
+        generator.num_cols = num_types * max(1, max_cols // num_types)
+        generator.curriculum = True
+        terrain.max_init_terrain_level = 0
+        if self.scene.num_envs < num_types:
+            self.curriculum.terrain_levels.func = rotating_terrain_levels
+
+    def configure_push(self):
+        self.events.push_robot = EventTermCfg(
+            func=mdp.push_by_setting_velocity,
+            mode="interval",
+            interval_range_s=(1.0, 3.0),
+            params={"velocity_range": {"x": (0.0, 0.0), "y": (0.0, 0.0)}},
+        )
+        self.curriculum.push_strength = CurriculumTermCfg(func=push_strength)
 
     def configure_action_rate(self, mode, weight):
         term = self.rewards.action_rate_l2
