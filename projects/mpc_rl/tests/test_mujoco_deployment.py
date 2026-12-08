@@ -317,7 +317,7 @@ class MujocoDeploymentTest(unittest.TestCase):
         model = make_model(ROBOT, 0.002, terrain="slop", slope_angle=15)
         gradient = np.tan(np.deg2rad(15))
         positions = [(0, 0), (.999, 0), (1.001, 0), (2.5, 0), (3.999, 0),
-                     (4.6, 0), (5.201, 0), (6.7, 0), (8.199, 0), (8.201, 0), (2.5, 1.6)]
+                     (4.6, 0), (5.201, 0), (6.7, 0), (8.199, 0), (8.201, 0), (2.5, 10.1)]
         expected = np.array([0, 0, .001, 1.5, 2.999, 3, 2.999, 1.5, .001, 0, 0]) * gradient
         np.testing.assert_allclose(self.terrain_heights(model, positions), expected, atol=1e-6)
         sim = MujocoDeployment(model, fixture())
@@ -325,6 +325,52 @@ class MujocoDeploymentTest(unittest.TestCase):
         np.testing.assert_allclose(sim.heights(), -.1, atol=1e-6)
         sim.step(np.zeros(12), 10)
         self.assertTrue(np.isfinite(sim.data.qpos).all())
+
+    def test_full_course_default_sections_and_training_heights(self):
+        model = make_model(ROBOT, .002, terrain="full")
+        for name, points, expected in (
+            ("floor", [(0, 0), (.999, 0), (26.001, 0), (12, 1.501), (15, -1.501)], [0] * 5),
+            ("full_slope_up", [(1.001, 0), (6, 0), (10.999, 0)], [.0001, .5, .9999]),
+            ("full_slope_down", [(16.001, 0), (21, 0), (25.999, 0)], [.9999, .5, .0001]),
+        ):
+            np.testing.assert_allclose(self.terrain_heights(model, points, name), expected, atol=1e-6)
+        heights = self.terrain_heights(model, [(11.001, 0), (12, 0), (13.999, 0)], "full_rough")
+        np.testing.assert_allclose([heights[0], heights[-1]], 1, atol=.00016)
+        np.testing.assert_allclose(np.unique(model.hfield_data) * .015, [0, .005, .01, .015], atol=1e-8)
+        box_centers = [(x, y) for x in (14.5, 15.5) for y in (-1, 0, 1)]
+        heights = self.terrain_heights(model, box_centers)
+        self.assertTrue(all(.985 <= z <= 1.015 for z in heights))
+        self.assertGreater(np.ptp(heights), 0)
+
+    def test_full_course_dimensions_follow_spawn_and_seed(self):
+        settings = dict(terrain="full", slope_angle=30, terrain_width=2.3, rough_length=1.8,
+                        rough_height=.04, rough_noise_step=.01, rough_grid_size=.2,
+                        boxes_length=1.3, box_size=.7, box_height=.025,
+                        spawn_origin=(3, -2, 0), spawn_yaw=np.pi / 2)
+        model = make_model(ROBOT, .002, seed=12, **settings)
+        repeat = make_model(ROBOT, .002, seed=12, **settings)
+        other = make_model(ROBOT, .002, seed=13, **settings)
+        np.testing.assert_array_equal(model.hfield_data, repeat.hfield_data)
+        np.testing.assert_array_equal(model.geom_size, repeat.geom_size)
+        self.assertFalse(np.array_equal(model.hfield_data, other.hfield_data))
+        self.assertFalse(np.array_equal(model.geom_size, other.geom_size))
+        self.assertEqual((int(model.hfield_nrow[0]), int(model.hfield_ncol[0])), (13, 10))
+        self.assertAlmostEqual(model.hfield_size[0, 2], .04)
+
+        ramp_length = np.sqrt(3)
+        rough_start = 1 + ramp_length
+        boxes_start = rough_start + 1.8
+        descent_start = boxes_start + 1.3
+        heights = self.terrain_heights(model, [(3, -1 + ramp_length / 2),
+                                                (3, -2 + descent_start + ramp_length / 2)])
+        np.testing.assert_allclose(heights, [.5, .5], atol=1e-6)
+        self.terrain_heights(model, [(3 - 1.149, -2 + rough_start + .5)], "full_rough")
+        heights = self.terrain_heights(model, [(3 - 1.149, -2 + boxes_start + 1.299)], "full_box_1_3")
+        self.assertLessEqual(abs(heights[0] - 1), .025)
+        np.testing.assert_allclose(self.terrain_heights(
+            model, [(3 - 1.151, -2 + boxes_start + .5), (3, -2 + descent_start + ramp_length + .001)],
+            "floor",
+        ), 0, atol=1e-6)
 
     def test_terrain_aliases_and_invalid_settings(self):
         for terrain, alias in (("flat", "plane"), ("slop", "slope")):
@@ -338,6 +384,10 @@ class MujocoDeploymentTest(unittest.TestCase):
                          {"roughness": 0}, {"roughness": 4.1}, {"roughness": float("nan")}):
             with self.subTest(settings=settings), self.assertRaises(ValueError):
                 make_model(ROBOT, .002, **settings)
+        for key, value in (("terrain_width", 0), ("rough_length", float("inf")), ("rough_grid_size", -1),
+                           ("rough_noise_step", 0), ("boxes_length", -1), ("box_size", 0), ("box_height", 1)):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"--{key.replace('_', '-')}"):
+                make_model(ROBOT, .002, terrain="full", **{key: value})
 
 
 if __name__ == "__main__":

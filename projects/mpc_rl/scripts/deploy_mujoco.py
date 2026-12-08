@@ -11,24 +11,53 @@ from pathlib import Path
 from time import perf_counter, sleep
 
 
+STEP_VEL_HOLD_SECONDS = 2
+STEP_VEL_TESTS = {
+    1: (0.0, 0.2, 0.4, 0.6, 0.4, 0.2, 0.0),
+    2: (0.0, 0.2, 0.4, 0.6, 0.8, 0.6, 0.4, 0.2, 0.0),
+    3: (0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 0.8, 0.6, 0.4, 0.2, 0.0),
+}
+
+
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--checkpoint", type=Path, required=True)
     cli.add_argument("--headless", action="store_true")
     cli.add_argument("--device", choices=("cpu", "cuda:0"), default="cpu", help="Policy and MPC device; physics is native CPU MuJoCo")
     cli.add_argument("--nominal", action="store_true", help="Use unit cost scales as an MPC baseline")
-    cli.add_argument("--duration", type=float, default=20.0, help="Maximum simulated seconds per episode")
+    cli.add_argument("--duration", type=float,
+                     help="Maximum simulated seconds per episode (20 by default, or the step test's required duration)")
     cli.add_argument("--episodes", type=int, default=1)
-    cli.add_argument("--command", type=float, nargs=3, default=(0.2, 0., 0.), metavar=("VX", "VY", "WZ"))
-    cli.add_argument("--terrain", choices=("flat", "rough", "stair", "slop", "plane", "slope"), default="flat",
+    cli.add_argument("--command", type=float, nargs=3, default=(0.2, 0., 0.), metavar=("VX", "VY", "WZ"),
+                     help="Initial velocity command for runs without a step velocity test")
+    step_vel_group = cli.add_mutually_exclusive_group()
+    for test, speeds in STEP_VEL_TESTS.items():
+        duration = len(speeds) * STEP_VEL_HOLD_SECONDS + 2
+        step_vel_group.add_argument(
+            f"--step-vel-test-{test}", dest="step_vel_test", action="store_const", const=test,
+            help=f"Flat-ground vx steps up to {max(speeds):g} m/s "
+                 f"({STEP_VEL_HOLD_SECONDS} s per step, {duration} s total)",
+        )
+    cli.add_argument("--terrain", choices=("flat", "rough", "stair", "slop", "full", "plane", "slope"), default="flat",
                      help="Generated terrain; plane aliases flat, slope aliases slop")
-    cli.add_argument("--rough-height", type=float, default=0.06,
-                     help="Maximum rough surface elevation above the flat ground in meters")
+    cli.add_argument("--rough-height", type=float,
+                     help="Maximum rough elevation above the section base in meters (rough: 0.06, full: 0.015)")
     cli.add_argument("--roughness", type=float, default=1.0,
                      help="Bump density, from 0.25 to 4; larger values create more closely spaced bumps")
     cli.add_argument("--stair-height", type=float, default=0.06, help="Rise per stair in meters")
     cli.add_argument("--stair-depth", type=float, default=0.3, help="Depth per stair in meters")
-    cli.add_argument("--slope-angle", type=float, default=10.0, help="Ramp angle in degrees (0 < angle < 45)")
+    cli.add_argument("--slope-angle", type=float,
+                     help="Ramp angle in degrees, 0 < angle < 45 (slop: 10, full: about 5.71)")
+    cli.add_argument("--terrain-width", type=float, default=3.0, help="Full course width in meters (default: 3)")
+    cli.add_argument("--rough-length", type=float, default=3.0, help="Full course rough length in meters (default: 3)")
+    cli.add_argument("--rough-grid-size", type=float, default=0.1,
+                     help="Full course rough height sample spacing in meters (default: 0.1)")
+    cli.add_argument("--rough-noise-step", type=float, default=0.005,
+                     help="Full course rough height increment in meters (default: 0.005)")
+    cli.add_argument("--boxes-length", type=float, default=2.0, help="Full course boxes length in meters (default: 2)")
+    cli.add_argument("--box-size", type=float, default=1.0, help="Full course box grid size in meters (default: 1)")
+    cli.add_argument("--box-height", type=float, default=0.015,
+                     help="Full course maximum box height deviation in meters (default: 0.015)")
     cli.add_argument("--scene", type=Path, help="Custom complete Go2 MJCF scene, overrides generated terrain")
     cli.add_argument("--origin", type=float, nargs=3, default=(0., 0., 0.))
     cli.add_argument("--yaw", type=float, default=0.0)
@@ -68,15 +97,32 @@ def _configure_jax_cuda_root():
 
 
 def main(args):
-    if not all(math.isfinite(x) for x in (*args.command, *args.origin, args.yaw, args.duration,
-                                        args.rough_height, args.stair_height, args.stair_depth, args.slope_angle)):
+    step_vel_speeds = STEP_VEL_TESTS.get(args.step_vel_test)
+    initial_command = args.command
+    duration = args.duration
+    if step_vel_speeds:
+        if args.terrain not in ("flat", "plane") or args.scene is not None:
+            raise ValueError("Step velocity tests require generated flat terrain")
+        test_duration = len(step_vel_speeds) * STEP_VEL_HOLD_SECONDS + 2
+        if duration is not None and duration != test_duration:
+            raise ValueError(f"--step-vel-test-{args.step_vel_test} requires --duration {test_duration}")
+        duration = test_duration
+        initial_command = (step_vel_speeds[0], 0.0, 0.0)
+    elif duration is None:
+        duration = 20.0
+    if not all(math.isfinite(x) for x in (*initial_command, *args.origin, args.yaw, duration,
+                                        args.stair_height, args.stair_depth)):
         raise ValueError("Numeric settings must be finite")
-    if min(args.duration, args.episodes, args.warmup, args.trace_every, args.rough_height) <= 0:
-        raise ValueError("Duration, episodes, warmup, trace interval and rough height must be positive")
+    if min(duration, args.episodes, args.warmup, args.trace_every) <= 0:
+        raise ValueError("Duration, episodes, warmup and trace interval must be positive")
+    if args.rough_height is not None and (not math.isfinite(args.rough_height) or args.rough_height <= 0):
+        raise ValueError("rough-height must be finite and positive")
     if not math.isfinite(args.roughness) or not 0.25 <= args.roughness <= 4:
         raise ValueError("roughness must be finite and between 0.25 and 4")
-    if min(args.stair_height, args.stair_depth) <= 0 or not 0 < args.slope_angle < 45:
-        raise ValueError("Stair height/depth must be positive and slope-angle must be between 0 and 45 degrees")
+    if min(args.stair_height, args.stair_depth) <= 0:
+        raise ValueError("Stair height/depth must be positive")
+    if args.slope_angle is not None and not 0 < args.slope_angle < 45:
+        raise ValueError("slope-angle must be finite and between 0 and 45 degrees")
     if args.start_height is not None and (not math.isfinite(args.start_height) or args.start_height <= 0):
         raise ValueError("start-height must be finite and positive")
     if not all(math.isfinite(x) and x > 0 for x in (args.plot_window, args.plot_hz)):
@@ -101,7 +147,9 @@ def main(args):
     from mpx_rl.runtime import restore_contract, weight_options
     from mpx_rl.deployment import load_deployment_spec
     from mpx_rl.bridge import BatchedWeightMPC
-    from mpx_rl.mujoco_deployment import CheckpointPolicy, MujocoDeployment, ObservationHistory, make_model, rotation
+    from mpx_rl.mujoco_deployment import (
+        CheckpointPolicy, MujocoDeployment, ObservationHistory, make_model, rotation, terrain_defaults,
+    )
 
     checkpoint = args.checkpoint.resolve()
     if not checkpoint.is_file():
@@ -127,9 +175,22 @@ def main(args):
     decimation = round(control_dt / physics_dt)
     if not math.isclose(decimation * physics_dt, control_dt) or not math.isclose(control_dt, 1 / config_go2.mpc_frequency):
         raise ValueError("Deployment timing differs from the MPC configuration")
-    model = make_model(Path(config_go2.model_path), physics_dt, args.terrain, args.seed, args.rough_height, args.scene,
-                       stair_height=args.stair_height, stair_depth=args.stair_depth, slope_angle=args.slope_angle,
-                       spawn_origin=args.origin, spawn_yaw=args.yaw, roughness=args.roughness)
+    if step_vel_speeds:
+        steps_per_speed = round(STEP_VEL_HOLD_SECONDS / control_dt)
+        episode_steps = round(duration / control_dt)
+    else:
+        episode_steps = math.ceil(duration / control_dt)
+    rough_height, slope_angle = terrain_defaults(args.terrain, args.rough_height, args.slope_angle)
+    full_terrain = {}
+    if args.terrain == "full" and args.scene is None:
+        full_terrain = {
+            "terrain_width": args.terrain_width, "rough_length": args.rough_length,
+            "rough_grid_size": args.rough_grid_size, "rough_noise_step": args.rough_noise_step,
+            "boxes_length": args.boxes_length, "box_size": args.box_size, "box_height": args.box_height,
+        }
+    model = make_model(Path(config_go2.model_path), physics_dt, args.terrain, args.seed, rough_height, args.scene,
+                       stair_height=args.stair_height, stair_depth=args.stair_depth, slope_angle=slope_angle,
+                       spawn_origin=args.origin, spawn_yaw=args.yaw, roughness=args.roughness, **full_terrain)
     sim = MujocoDeployment(model, spec, args.origin)
     history = ObservationHistory(spec, args.seed, args.observation_noise)
     bridge = BatchedWeightMPC(1, saved.get("nominal_diagonals"), device=args.device)
@@ -139,7 +200,7 @@ def main(args):
         checkpoint, spec["observation_dim"], args.device, num_actions=weights.action_dim,
     )
     previous_action = np.zeros(weights.action_dim, dtype=np.float32)
-    commands = np.asarray(args.command, dtype=np.float32)
+    commands = np.asarray(initial_command, dtype=np.float32)
     zero = torch.zeros((1, weights.action_dim), device=args.device)
     nominal_scales = torch.ones((1, weights.weight_size), device=args.device)
     reset = torch.ones(1, dtype=torch.bool, device=args.device)
@@ -181,6 +242,10 @@ def main(args):
 
     def on_key(key):
         nonlocal reset_requested
+        if key == 82:  # R
+            reset_requested = True
+        if step_vel_speeds:
+            return
         if key == 87: commands[0] += 0.1  # W
         elif key == 83: commands[0] -= 0.1  # S
         elif key == 65: commands[1] += 0.1  # A
@@ -188,7 +253,6 @@ def main(args):
         elif key == 81: commands[2] += 0.1  # Q
         elif key == 69: commands[2] -= 0.1  # E
         elif key == 32: commands[:] = 0  # Space
-        elif key == 82: reset_requested = True  # R
 
     closed = False
     try:
@@ -205,7 +269,10 @@ def main(args):
             viewer = mujoco.viewer.launch_passive(model, sim.data, key_callback=on_key)
             viewer.cam.distance = 2.2
             viewer.cam.elevation = -20
-            print("[MPX] W/S: vx, A/D: vy, Q/E: yaw rate, Space: stop, R: end/reset episode", flush=True)
+            if step_vel_speeds:
+                print("[MPX] Scripted vx test. R: end/reset episode", flush=True)
+            else:
+                print("[MPX] W/S: vx, A/D: vy, Q/E: yaw rate, Space: stop, R: end/reset episode", flush=True)
         video = nullcontext() if video_path is None else record_evaluation(ffmpeg, model, video_path, control_dt)
         with video as record_frame, trace_path.open("w") as trace, torch.inference_mode():
             for episode in range(args.episodes):
@@ -217,13 +284,16 @@ def main(args):
                 peak_effort = 0.0
                 wall_start = perf_counter()
                 reason = "duration"
-                for step in range(math.ceil(args.duration / control_dt)):
+                for step in range(episode_steps):
                     if viewer is not None and not viewer.is_running():
                         reason, closed = "window_closed", True
                         break
                     if reset_requested:
                         reason = "manual_reset"
                         break
+                    if step_vel_speeds:
+                        speed_index = min(step // steps_per_speed, len(step_vel_speeds) - 1)
+                        commands[0] = step_vel_speeds[speed_index]
                     started = perf_counter()
                     observation = history.append(sim.frame(commands, previous_action))
                     previous_action, scales, applied_scales, torque, joint_targets = control(
@@ -291,10 +361,11 @@ def main(args):
               "policy_joint_names": spec["policy_joint_names"], "motor_joint_names": spec["motor"]["joint_names"],
               "motor_armature": motor["armature"], "motor_armature_source": armature_source,
               "terrain": str(args.scene) if args.scene else args.terrain, "seed": args.seed,
-              "initial_command": list(args.command), "origin": list(args.origin), "initial_yaw": args.yaw,
-              "rough_height": args.rough_height, "start_height": args.start_height or spec["default_base_height"],
+              "initial_command": list(initial_command), "origin": list(args.origin), "initial_yaw": args.yaw,
+              "rough_height": rough_height, "start_height": args.start_height or spec["default_base_height"],
               "roughness": args.roughness,
-              "stair_height": args.stair_height, "stair_depth": args.stair_depth, "slope_angle": args.slope_angle,
+              "stair_height": args.stair_height, "stair_depth": args.stair_depth, "slope_angle": slope_angle,
+              **full_terrain,
               "observation_noise": args.observation_noise, "control_dt": control_dt, "physics_dt": physics_dt,
               "warmup_seconds": warmup_seconds, "warmup_steps": args.warmup, "episodes": report_episodes,
               "control_mean_ms": float(np.mean(timings)), "control_p95_ms": float(np.percentile(timings, 95)),
@@ -304,6 +375,8 @@ def main(args):
               "scale_plot_enabled": monitor is not None,
               "scale_plot_dropped_samples": monitor.dropped if monitor is not None else 0,
               "isaac_imported": any(name.startswith(("omni.", "isaacsim")) for name in __import__("sys").modules)}
+    if step_vel_speeds:
+        report["step_vel_test"] = args.step_vel_test
     if video_path is not None:
         report["video"] = str(video_path)
     args.output.write_text(json.dumps(report, indent=2) + "\n")

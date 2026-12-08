@@ -7,7 +7,10 @@ from pathlib import Path
 
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 os.environ.setdefault("XLA_FLAGS", "--xla_gpu_enable_command_buffer=")
-from mpx_rl.runtime import add_project_args, build_cfg, restore_contract, runner_config, selected_terrain_types, start_app
+from mpx_rl.runtime import (
+    LOW_SPEED_TERRAINS, add_project_args, build_cfg, restore_contract, runner_config, selected_terrain_types, start_app,
+    terrain_curriculum_options,
+)
 
 
 def main(args):
@@ -21,10 +24,31 @@ def main(args):
         restore_contract(args)
     cfg, agent = build_cfg(args)
     reference = UnitreeGo2RoughEnvCfg()
+    terrain_types = selected_terrain_types(args)
+    curriculum_enabled, curriculum_speed = terrain_curriculum_options(args)
+    reduced_commands = not LOW_SPEED_TERRAINS.isdisjoint(terrain_types)
+    push = bool(args.push) and not reduced_commands
     events = cfg.events.to_dict()
-    assert (events.pop("push_robot") is not None) == bool(args.push)
-    assert events == {key: value for key, value in reference.events.to_dict().items() if key != "push_robot"}
-    assert (getattr(cfg.curriculum, "push_strength", None) is not None) == bool(args.push)
+    expected_events = reference.events.to_dict()
+    del expected_events["push_robot"]
+    assert cfg.rewards.flat_orientation_l2.weight == (0.0 if reduced_commands else -2.5)
+    if reduced_commands:
+        expected_events["add_base_mass"] = None
+        expected_events["base_external_force_torque"] = None
+        expected_events["reset_base"]["params"]["pose_range"] = {}
+        expected_events["reset_base"]["params"]["velocity_range"] = {}
+        assert not cfg.observations.policy.enable_corruption
+        velocity = cfg.commands.base_velocity
+        assert velocity.ranges.lin_vel_x == velocity.ranges.lin_vel_y == (-0.5, 0.5)
+        assert velocity.ranges.ang_vel_z == (-0.5, 0.5)
+        assert velocity.heading_control_stiffness == 0.25
+        assert velocity.ranges.heading == reference.commands.base_velocity.ranges.heading
+    else:
+        assert cfg.commands.base_velocity.ranges.to_dict() == reference.commands.base_velocity.ranges.to_dict()
+        assert cfg.commands.base_velocity.heading_control_stiffness == reference.commands.base_velocity.heading_control_stiffness
+    assert (events.pop("push_robot") is not None) == push
+    assert events == expected_events
+    assert (getattr(cfg.curriculum, "push_strength", None) is not None) == push
     actuator = cfg.scene.robot.actuators["base_legs"].to_dict()
     reference_actuator = reference.scene.robot.actuators["base_legs"].to_dict()
     assert all(actuator[key] == value for key, value in reference_actuator.items() if key != "armature")
@@ -32,17 +56,25 @@ def main(args):
     adjusted_rewards = {"flat_orientation_l2", "feet_air_time", "action_rate_l2", "undesired_contacts"}
     assert all(rewards[key] == value for key, value in reference.rewards.to_dict().items()
                if key not in adjusted_rewards)
-    terrain_types = selected_terrain_types(args)
     if terrain_types:
         generator = cfg.scene.terrain.terrain_generator
         assert cfg.scene.terrain.terrain_type == "generator"
         assert tuple(generator.sub_terrains) == ("plane", *terrain_types)
-        assert generator.curriculum and cfg.curriculum.terrain_levels is not None
+        assert generator.curriculum
+        assert cfg.scene.terrain.max_init_terrain_level == (0 if curriculum_enabled else None)
+        assert (cfg.curriculum.terrain_levels is not None) == curriculum_enabled
+        if curriculum_enabled:
+            assert cfg.curriculum.terrain_levels.params["speed"] == curriculum_speed
     else:
         assert cfg.scene.terrain.terrain_type == "plane"
         assert cfg.curriculum.terrain_levels is None
     env = CachedRslRlWrapper(ManagerBasedRLEnv(cfg=cfg))
     try:
+        terrain = env.unwrapped.scene.terrain
+        if terrain_types:
+            initial_levels = terrain.terrain_levels.clone()
+            if curriculum_enabled:
+                assert (initial_levels == 0).all().item()
         term = env.unwrapped.action_manager.get_term("mpc_weights")
         zero = torch.zeros(env.num_envs, env.num_actions, device=env.device)
         obs, _ = env.get_observations()
@@ -56,6 +88,8 @@ def main(args):
         obs, reward, done, extras = env.step(zero)
         assert done[0].item() and not done[1:].any().item()
         assert extras["time_outs"][0].item()
+        if terrain_types and not curriculum_enabled:
+            torch.testing.assert_close(terrain.terrain_levels, initial_levels)
         # A reset history must repeat the new state, never carry frames from the old episode.
         manager = env.unwrapped.observation_manager
         for buffer in manager._group_obs_term_history_buffer["policy"].values():

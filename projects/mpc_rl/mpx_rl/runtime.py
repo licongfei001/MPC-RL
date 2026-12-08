@@ -14,9 +14,11 @@ from .weights import (
 CRITIC_FUSIONS = ("concat", "split-mlp", "temporal")
 ACTION_RATES = ("linear", "log", "sctr", "sctr-reg")
 DEFAULT_ACTION_RATE_WEIGHT = -0.01
+DEFAULT_TERRAIN_CURRICULUM_SPEED = 1.0
 OPTIONAL_TERRAINS = (
     "boxes", "random_rough", "pyramid_stairs", "pyramid_stairs_inv", "hf_pyramid_slope", "hf_pyramid_slope_inv",
 )
+LOW_SPEED_TERRAINS = frozenset(("boxes", "random_rough", "hf_pyramid_slope", "hf_pyramid_slope_inv"))
 
 
 def critic_options(args):
@@ -61,6 +63,20 @@ def selected_terrain_types(args):
     return tuple(name for name in OPTIONAL_TERRAINS if name in selected)
 
 
+def terrain_curriculum_options(args):
+    enabled = getattr(args, "terrain_curriculum", None)
+    speed = getattr(args, "terrain_curriculum_speed", None)
+    if speed is None:
+        speed = DEFAULT_TERRAIN_CURRICULUM_SPEED
+    if not math.isfinite(speed) or speed <= 0:
+        raise ValueError("--terrain-curriculum-speed must be finite and positive")
+    return enabled is not False, speed
+
+
+def push_enabled(args):
+    return bool(getattr(args, "push", False)) and LOW_SPEED_TERRAINS.isdisjoint(selected_terrain_types(args))
+
+
 def add_project_args(parser):
     parser.add_argument("--num-envs", type=int, default=4096)
     parser.add_argument("--seed", type=int, default=42)
@@ -79,9 +95,15 @@ def add_project_args(parser):
                         help="Include all rough terrains or start with plane only (default: plane)")
     for name in OPTIONAL_TERRAINS:
         parser.add_argument("--" + name.replace("_", "-"), action="append_const", const=name, dest="terrain_types",
-                            help=f"Include {name} alongside the plane in the terrain curriculum")
+                            help=f"Include {name} alongside the plane")
+    parser.add_argument("--terrain-curriculum", action=BooleanOptionalAction,
+                        help="Advance terrain levels by performance (default: on for generated terrain). "
+                             "When off, sample fixed levels from the full range at startup.")
+    parser.add_argument("--terrain-curriculum-speed", type=float,
+                        help="Divide the original promotion distance by this factor "
+                             f"(default for new runs: {DEFAULT_TERRAIN_CURRICULUM_SPEED:g})")
     parser.add_argument("--push", action=BooleanOptionalAction,
-                        help="Enable the random horizontal push curriculum (default: off)")
+                        help="Enable random horizontal pushes on plane or stairs-only terrain (default: off)")
     parser.add_argument("--robot-usd", type=str, help="Optional local mirror of the official Go2 USD")
     parser.add_argument("--small-terrain", action="store_true", help="Use a smaller terrain grid for smoke tests")
     parser.add_argument("--episode-length", type=float, default=20.0)
@@ -126,8 +148,10 @@ def build_cfg(args):
     action.nominal_diagonals = nominal_diagonals(args)
     if args.robot_usd:
         cfg.scene.robot.spawn.usd_path = str(Path(args.robot_usd).resolve())
-    cfg.configure_terrain(selected_terrain_types(args), args.small_terrain)
-    if getattr(args, "push", False):
+    terrain_curriculum, terrain_curriculum_speed = terrain_curriculum_options(args)
+    cfg.configure_terrain(selected_terrain_types(args), args.small_terrain,
+                          curriculum_enabled=terrain_curriculum, curriculum_speed=terrain_curriculum_speed)
+    if push_enabled(args):
         cfg.configure_push()
     return cfg, agent
 
@@ -194,12 +218,14 @@ def contract(args):
     legacy = getattr(args, "legacy_observations", False)
     weights = weight_options(args)
     terrain_types = selected_terrain_types(args)
+    terrain_curriculum, terrain_curriculum_speed = terrain_curriculum_options(args)
     saved = {
         "schema": 5, "isaac_sim": "4.2.0", "isaac_lab_tag": "v1.4.1", "rsl_rl": "2.2.4",
         "legacy_observations": legacy, "history": args.history, "height_size": list(args.height_size),
         "height_resolution": args.height_resolution, **weights.metadata(),
         "action_names": list(weights.action_names), "scale_names": list(weights.scale_names),
         "terrain": "rough" if terrain_types else "plane", "terrain_types": list(terrain_types),
+        "terrain_curriculum": terrain_curriculum, "terrain_curriculum_speed": terrain_curriculum_speed,
         "push": bool(getattr(args, "push", False)), "small_terrain": args.small_terrain, "robot_usd": args.robot_usd,
         "episode_length": args.episode_length, "nominal_diagonals": nominal_diagonals(args),
         "controller": controller_contract(),
@@ -260,6 +286,11 @@ def restore_contract(args):
             args.terrain = saved["terrain"]
     if getattr(args, "push", None) is None:
         args.push = saved.get("push", False)
+    # Older checkpoints used the original, unscaled promotion distance.
+    for key, default in (("terrain_curriculum", True), ("terrain_curriculum_speed", 1.0)):
+        if getattr(args, key, None) is None:
+            setattr(args, key, saved.get(key, default))
+    terrain_curriculum_options(args)
     for key in ("history", "height_size", "height_resolution",
                 "small_terrain", "robot_usd", "episode_length"):
         setattr(args, key, saved[key])

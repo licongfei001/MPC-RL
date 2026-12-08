@@ -20,11 +20,11 @@ from omni.isaac.lab.envs import mdp
 from omni.isaac.lab.managers import CurriculumTermCfg, EventTermCfg
 from omni.isaac.lab.terrains import MeshPlaneTerrainCfg
 from omni.isaac.lab.terrains.height_field import hf_terrains
-from omni.isaac.lab_tasks.manager_based.locomotion.velocity.mdp.curriculums import terrain_levels_vel
 
 from .actions import FOOT_NAMES, MPCWeightActionCfg
 from .actuation import go2_joint_armature
 from .contact import sum_contact_patches
+from .runtime import DEFAULT_TERRAIN_CURRICULUM_SPEED, LOW_SPEED_TERRAINS
 
 
 def random_rough_curriculum(difficulty, cfg):
@@ -35,16 +35,28 @@ def random_rough_curriculum(difficulty, cfg):
     return hf_terrains.random_uniform_terrain(difficulty, scaled_cfg)
 
 
-def rotating_terrain_levels(env, env_ids):
-    """Visit every terrain over successive episodes when there are fewer robots than types."""
-    mean_level = terrain_levels_vel(env, env_ids)
+def terrain_levels(env, env_ids, speed):
+    """Adjust the terrain row at reset using the completed episode's travel distance."""
+    terrain = env.scene.terrain
+    position = env.scene["robot"].data.root_pos_w[env_ids, :2]
+    distance = (position - terrain.env_origins[env_ids, :2]).norm(dim=1)
+    completed = env.episode_length_buf[env_ids] > 0
+    promotion_distance = 0.5 * terrain.cfg.terrain_generator.size[0] / speed
+    move_up = completed & (distance > promotion_distance)
+    command = env.command_manager.get_command("base_velocity")[env_ids, :2]
+    move_down = completed & ~move_up & (distance < 0.5 * command.norm(dim=1) * env.max_episode_length_s)
+    terrain.update_env_origins(env_ids, move_up, move_down)
+    return terrain.terrain_levels.float().mean()
+
+
+def rotate_terrain_types(env, env_ids):
+    """Visit every terrain type over successive episodes when there are too few robots."""
     terrain = env.scene.terrain
     columns = terrain.terrain_types[env_ids]
     next_columns = (columns + 1) % terrain.cfg.terrain_generator.num_cols
     columns = torch.where(env.episode_length_buf[env_ids] > 0, next_columns, columns)
     terrain.terrain_types[env_ids] = columns
     terrain.env_origins[env_ids] = terrain.terrain_origins[terrain.terrain_levels[env_ids], columns]
-    return mean_level
 
 
 def push_strength(env, env_ids):
@@ -215,8 +227,8 @@ class Go2MPCEnvCfg(UnitreeGo2RoughEnvCfg):
         self.scene.terrain.visual_material = sim_utils.PreviewSurfaceCfg(diffuse_color=(0.25, 0.3, 0.25))
         self.scene.sky_light.spawn.texture_file = None
         self.commands.base_velocity.debug_vis = False
-        self.rewards.flat_orientation_l2.weight = 0.0
-        self.rewards.dof_acc_l2.weight = 0.0
+        self.rewards.flat_orientation_l2.weight = -2.5
+        # self.rewards.dof_acc_l2.weight = 0.0
         # self.rewards.dof_torques_l2.weight = 0.0
         self.scene.robot.init_state.pos = (0.0, 0.0, 0.33)
         # self.rewards.base_height_l2 = RewTerm(
@@ -242,7 +254,8 @@ class Go2MPCEnvCfg(UnitreeGo2RoughEnvCfg):
             },
         )
 
-    def configure_terrain(self, terrain_types, small_terrain):
+    def configure_terrain(self, terrain_types, small_terrain, *,
+                          curriculum_enabled=True, curriculum_speed=DEFAULT_TERRAIN_CURRICULUM_SPEED):
         terrain = self.scene.terrain
         if not terrain_types:
             terrain.terrain_type = "plane"
@@ -259,22 +272,39 @@ class Go2MPCEnvCfg(UnitreeGo2RoughEnvCfg):
             sub_terrain.proportion = 1.0
 
         if "boxes" in terrain_types:
+            # Isaac Lab scales the box-height variation with row difficulty.
             generator.size = (8.5, 8.5)
             boxes = generator.sub_terrains["boxes"]
-            boxes.grid_width = 1.0
-            boxes.grid_height_range = (0.0, 0.015)
+            boxes.grid_width = 0.3
+            boxes.grid_height_range = (0.0, 0.03)
             boxes.holes = False
             boxes.platform_width = 2.0
 
         if "random_rough" in terrain_types:
             rough = generator.sub_terrains["random_rough"]
-            rough.noise_range = (0.0, 0.015)
-            rough.noise_step = 0.005
+            rough.noise_range = (0.0, 0.03)
+            rough.noise_step = 0.01
             rough.function = random_rough_curriculum
 
+        # Both slope variants interpolate their slope magnitude by row difficulty.
         for name in ("hf_pyramid_slope", "hf_pyramid_slope_inv"):
             if name in terrain_types:
-                generator.sub_terrains[name].slope_range = (0.0, 0.1)
+                generator.sub_terrains[name].slope_range = (0.0, 0.2)
+
+        if not LOW_SPEED_TERRAINS.isdisjoint(terrain_types):
+            self.rewards.flat_orientation_l2.weight = -0.1 # -0.5
+            velocity = self.commands.base_velocity
+            # velocity.ranges.lin_vel_x = (-0.5, 0.5)
+            # velocity.ranges.lin_vel_y = (-0.5, 0.5)
+            velocity.ranges.ang_vel_z = tuple(0.5 * bound for bound in velocity.ranges.ang_vel_z)
+            velocity.heading_control_stiffness *= 0.5
+
+            self.events.add_base_mass = None
+            self.events.base_external_force_torque = None
+            # Reset to the default root state at each terrain origin.
+            self.events.reset_base.params["pose_range"] = {}
+            self.events.reset_base.params["velocity_range"] = {}
+            self.observations.policy.enable_corruption = False
 
         if small_terrain:
             generator.num_rows = 4
@@ -283,10 +313,15 @@ class Go2MPCEnvCfg(UnitreeGo2RoughEnvCfg):
         num_types = len(generator.sub_terrains)
         max_cols = min(generator.num_cols, self.scene.num_envs)
         generator.num_cols = num_types * max(1, max_cols // num_types)
+        # Build the same ordered terrain grid for both training conditions.
         generator.curriculum = True
-        terrain.max_init_terrain_level = 0
+        terrain.max_init_terrain_level = 0 if curriculum_enabled else None
+        self.curriculum.terrain_levels = (
+            CurriculumTermCfg(func=terrain_levels, params={"speed": curriculum_speed})
+            if curriculum_enabled else None
+        )
         if self.scene.num_envs < num_types:
-            self.curriculum.terrain_levels.func = rotating_terrain_levels
+            self.curriculum.rotate_terrain_types = CurriculumTermCfg(func=rotate_terrain_types)
 
     def configure_push(self):
         self.events.push_robot = EventTermCfg(

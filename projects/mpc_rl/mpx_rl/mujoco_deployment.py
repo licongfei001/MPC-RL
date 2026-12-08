@@ -2,6 +2,7 @@
 
 from argparse import Namespace
 from collections import deque
+from math import atan, degrees
 import xml.etree.ElementTree as ET
 
 import mujoco
@@ -124,22 +125,97 @@ class CheckpointPolicy:
         return result
 
 
-def make_model(robot_xml, physics_dt, terrain="flat", seed=42, rough_height=0.06, scene=None,
-               *, stair_height=0.06, stair_depth=0.3, slope_angle=10.0,
-               spawn_origin=(0., 0., 0.), spawn_yaw=0., roughness=1.0):
-    """Build terrain; rough lies ahead of the spawn, stairs/ramps along world +X."""
+def terrain_defaults(terrain, rough_height, slope_angle):
+    if rough_height is None:
+        rough_height = 0.015 if terrain == "full" else 0.06
+    if slope_angle is None:
+        slope_angle = degrees(atan(0.1)) if terrain == "full" else 10.0
+    return rough_height, slope_angle
+
+
+def _add_ramp(asset, parent, name, start, end, half_width, height, uphill):
+    vertices = [(x, y, 0) for x in (start, end) for y in (-half_width, half_width)]
+    crest = end if uphill else start
+    vertices.extend((crest, y, height) for y in (-half_width, half_width))
+    ET.SubElement(asset, "mesh", name=name, vertex=" ".join(str(v) for vertex in vertices for v in vertex))
+    ET.SubElement(parent, "geom", name=name, type="mesh", mesh=name,
+                  rgba="0.45 0.5 0.4 1", friction="0.6 0.005 0.0001")
+
+
+def _add_full_terrain(asset, world, rng, spawn_origin, spawn_yaw, slope_angle, terrain_width,
+                      rough_length, rough_height, rough_grid_size, rough_noise_step,
+                      boxes_length, box_size, box_height):
+    rise = 0.5
+    half_width = terrain_width / 2
+    ramp_length = rise / np.tan(np.deg2rad(slope_angle))
+    rough_start = 1.0 + ramp_length
+    boxes_start = rough_start + rough_length
+    descent_start = boxes_start + boxes_length
+    course = ET.SubElement(world, "frame", pos=f"{spawn_origin[0]} {spawn_origin[1]} 0",
+                           quat=f"{np.cos(spawn_yaw / 2)} 0 0 {np.sin(spawn_yaw / 2)}")
+    _add_ramp(asset, course, "full_slope_up", 1.0, rough_start, half_width, rise, uphill=True)
+    _add_ramp(asset, course, "full_slope_down", descent_start, descent_start + ramp_length,
+              half_width, rise, uphill=False)
+
+    # Sample discrete Isaac-style noise and return to the platform elevation at the patch edges.
+    rows = max(3, int(np.ceil(terrain_width / rough_grid_size)) + 1)
+    cols = max(3, int(np.ceil(rough_length / rough_grid_size)) + 1)
+    max_level = int(np.nextafter(rough_height / rough_noise_step, np.inf))
+    heights = np.zeros((rows, cols))
+    heights[1:-1, 1:-1] = rng.integers(0, max_level + 1, size=(rows - 2, cols - 2))
+    heights *= rough_noise_step / rough_height
+    ET.SubElement(asset, "hfield", name="full_rough", nrow=str(rows), ncol=str(cols),
+                  size=f"{rough_length / 2} {half_width} {rough_height} {rise}")
+    ET.SubElement(course, "geom", name="full_rough", type="hfield", hfield="full_rough",
+                  pos=f"{rough_start + rough_length / 2} 0 {rise}",
+                  rgba="0.35 0.4 0.3 1", friction="0.6 0.005 0.0001")
+
+    # Crop the final row and column so boxes cover the full rectangular section.
+    x_edges = np.arange(0., boxes_length, box_size)
+    y_edges = np.arange(0., terrain_width, box_size)
+    x_edges = np.append(x_edges[x_edges < boxes_length], boxes_length) + boxes_start
+    y_edges = np.append(y_edges[y_edges < terrain_width], terrain_width) - half_width
+    for i, (x0, x1) in enumerate(zip(x_edges[:-1], x_edges[1:])):
+        for j, (y0, y1) in enumerate(zip(y_edges[:-1], y_edges[1:])):
+            half_height = (rise + rng.uniform(-box_height, box_height)) / 2
+            ET.SubElement(course, "geom", name=f"full_box_{i}_{j}", type="box",
+                          pos=f"{(x0 + x1) / 2} {(y0 + y1) / 2} {half_height}",
+                          size=f"{(x1 - x0) / 2} {(y1 - y0) / 2} {half_height}",
+                          rgba="0.6 0.55 0.45 1" if (i + j) % 2 == 0 else "0.5 0.45 0.35 1",
+                          friction="0.6 0.005 0.0001")
+    return heights
+
+
+def make_model(robot_xml, physics_dt, terrain="flat", seed=42, rough_height=None, scene=None,
+               *, stair_height=0.06, stair_depth=0.3, slope_angle=None,
+               spawn_origin=(0., 0., 0.), spawn_yaw=0., roughness=1.0, terrain_width=3.0,
+               rough_length=3.0, rough_grid_size=0.1, rough_noise_step=0.005,
+               boxes_length=2.0, box_size=1.0, box_height=0.015):
+    """Build rough/full ahead of spawn or stairs/ramps along world +X."""
     if scene is not None:
         model = mujoco.MjModel.from_xml_path(str(scene.resolve()))
     else:
         terrain = {"plane": "flat", "slope": "slop"}.get(terrain, terrain)
-        if terrain not in ("flat", "rough", "stair", "slop"):
+        if terrain not in ("flat", "rough", "stair", "slop", "full"):
             raise ValueError(f"Unknown terrain: {terrain}")
+        rough_height, slope_angle = terrain_defaults(terrain, rough_height, slope_angle)
         if not all(np.isfinite(x) and x > 0 for x in (rough_height, stair_height, stair_depth)):
             raise ValueError("Terrain heights and stair depth must be finite and positive")
         if not np.isfinite(slope_angle) or not 0 < slope_angle < 45:
             raise ValueError("slope-angle must be finite and between 0 and 45 degrees")
         if not np.isfinite(roughness) or not 0.25 <= roughness <= 4:
             raise ValueError("roughness must be finite and between 0.25 and 4")
+        if terrain in ("rough", "full"):
+            if len(spawn_origin) != 3 or not all(np.isfinite(x) for x in (*spawn_origin, spawn_yaw)):
+                raise ValueError("Spawn origin and yaw must be finite")
+        if terrain == "full":
+            for name, value in (("terrain-width", terrain_width), ("rough-length", rough_length),
+                                ("rough-grid-size", rough_grid_size), ("rough-noise-step", rough_noise_step),
+                                ("boxes-length", boxes_length), ("box-size", box_size)):
+                if not np.isfinite(value) or value <= 0:
+                    raise ValueError(f"--{name} must be finite and positive")
+            if not np.isfinite(box_height) or not 0 <= box_height < 1:
+                raise ValueError("--box-height must be finite and in [0, 1) meters")
         root = ET.parse(robot_xml).getroot()
         compiler = root.find("compiler")
         meshdir = compiler.attrib.pop("meshdir", "")
@@ -157,8 +233,6 @@ def make_model(robot_xml, physics_dt, terrain="flat", seed=42, rough_height=0.06
         ET.SubElement(world, "geom", name="floor", type="plane", size="0 0 0.1", material="mpx_floor_grid",
                       friction="0.6 0.005 0.0001")
         if terrain == "rough":
-            if len(spawn_origin) != 3 or not all(np.isfinite(x) for x in (*spawn_origin, spawn_yaw)):
-                raise ValueError("Spawn origin and yaw must be finite")
             # The 10 m patch starts 1 m ahead of the robot's initial heading.
             center_x = spawn_origin[0] + 6 * np.cos(spawn_yaw)
             center_y = spawn_origin[1] + 6 * np.sin(spawn_yaw)
@@ -187,25 +261,21 @@ def make_model(robot_xml, physics_dt, terrain="flat", seed=42, rough_height=0.06
                           rgba="0.6 0.55 0.45 1", friction="0.6 0.005 0.0001")
         elif terrain == "slop":
             # Solid wedges meet the floor exactly; no vertical lip at the entry.
-            start, length, half_width, landing = 1.0, 3.0, 1.5, 1.2
+            start, length, half_width, landing = 1.0, 3.0, 10.0, 1.2
             height = length * np.tan(np.deg2rad(slope_angle))
-            for side, x0, z0, z1 in (("up", start, 0., height),
-                                      ("down", start + length + landing, height, 0.)):
-                vertices = [(x0, -half_width, 0), (x0, half_width, 0),
-                            (x0 + length, -half_width, 0), (x0 + length, half_width, 0)]
-                if z0 == 0:
-                    vertices.extend([(x0 + length, -half_width, z1), (x0 + length, half_width, z1)])
-                else:
-                    vertices.extend([(x0, -half_width, z0), (x0, half_width, z0)])
-                name = f"slope_{side}"
-                ET.SubElement(asset, "mesh", name=name,
-                              vertex=" ".join(str(v) for vertex in vertices for v in vertex))
-                ET.SubElement(world, "geom", name=name, type="mesh", mesh=name,
-                              rgba="0.45 0.5 0.4 1", friction="0.6 0.005 0.0001")
+            descent_start = start + length + landing
+            _add_ramp(asset, world, "slope_up", start, start + length, half_width, height, uphill=True)
+            _add_ramp(asset, world, "slope_down", descent_start, descent_start + length,
+                      half_width, height, uphill=False)
             ET.SubElement(world, "geom", name="slope_landing", type="box",
                           pos=f"{start + length + landing / 2} 0 {height / 2}",
                           size=f"{landing / 2} {half_width} {height / 2}",
                           rgba="0.5 0.55 0.45 1", friction="0.6 0.005 0.0001")
+        elif terrain == "full":
+            full_heights = _add_full_terrain(
+                asset, world, np.random.default_rng(seed), spawn_origin, spawn_yaw, slope_angle, terrain_width,
+                rough_length, rough_height, rough_grid_size, rough_noise_step, boxes_length, box_size, box_height,
+            )
         model = mujoco.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
         if terrain == "rough":
             from scipy.ndimage import gaussian_filter
@@ -223,6 +293,9 @@ def make_model(robot_xml, physics_dt, terrain="flat", seed=42, rough_height=0.06
             heights *= np.clip(edge_distance / 0.5, 0, 1)
             heights /= heights.max()  # The highest surface point is rough_height.
             model.hfield_data[:] = heights.ravel()
+        elif terrain == "full":
+            address = model.hfield_adr[model.hfield("full_rough").id]
+            model.hfield_data[address:address + full_heights.size] = full_heights.ravel()
     model.opt.timestep = physics_dt
     # Isolate terrain rays and disable robot self collision, matching the source.
     static = model.body_rootid[model.geom_bodyid] == 0

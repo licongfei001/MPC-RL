@@ -39,6 +39,23 @@ bash projects/mpc_rl/scripts/mujoco.sh --headless \
 
 窗口按键：W/S 调整 vx，A/D 调整 vy，Q/E 调整 yaw rate，空格将命令归零，R 结束当前 episode 并进入下一个。要反复重置可以设置 `--episodes 100`。达到 `--duration`、跌倒、按 R 或关闭窗口都会明确记录结束原因；不会丢弃跌倒数据。默认一个 episode，到期后窗口关闭。
 
+### 平地阶梯速度测试
+
+速度测试使用自动生成的平地（`--terrain flat` 或 `plane`）。每个 episode 从零速开始，按仿真时间每 2 秒切换一次机身前向速度 `vx`，最后再保持零速 2 秒。`vy` 和偏航角速度始终为零。每次运行可选一项，`--duration` 默认使用表中的总时长，显式指定时也须使用该值。测试期间速度由脚本控制，窗口中的 R 键仍可结束当前 episode。
+
+| 选项 | `vx` 序列（m/s） | 信号时长 | 总时长 |
+| --- | --- | ---: | ---: |
+| `--step-vel-test-1` | 0.0, 0.2, 0.4, 0.6, 0.4, 0.2, 0.0 | 14 秒 | 16 秒 |
+| `--step-vel-test-2` | 0.0, 0.2, 0.4, 0.6, 0.8, 0.6, 0.4, 0.2, 0.0 | 18 秒 | 20 秒 |
+| `--step-vel-test-3` | 0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 0.8, 0.6, 0.4, 0.2, 0.0 | 22 秒 | 24 秒 |
+
+```bash
+bash projects/mpc_rl/scripts/mujoco.sh --headless \
+  --checkpoint logs/go2_centroidal_weights/run1/model_final.pt \
+  --step-vel-test-3 --duration 24 \
+  --output artifacts/mpc_rl/mujoco/step_vel_test_3.json
+```
+
 ### 无窗口录制视频
 
 ```bash
@@ -103,19 +120,35 @@ bash projects/mpc_rl/scripts/python.sh projects/mpc_rl/scripts/export_deployment
 
 ## 地形和初始状态
 
-`--terrain` 支持以下四种场景，运行时自动创建完整 Go2 MJCF 和碰撞地形：
+`--terrain` 支持以下五种场景，运行时自动创建完整 Go2 MJCF 和碰撞地形。
 
 | 选项 | 场景 |
 | --- | --- |
 | `flat`（默认） | 无限平地；兼容旧名称 `plane` |
 | `rough` | 机器人出生点前方的 10×10 m 随机粗糙高度场，使用 `--seed` 固定生成结果 |
 | `stair` | 沿世界 +X 方向的 8 级上楼梯、1.2 m 顶部平台、8 级下楼梯；宽 3 m |
-| `slop` | 沿世界 +X 方向的 3 m 上坡、1.2 m 顶部平台、3 m 下坡；宽 3 m，兼容名称 `slope` |
+| `slop` | 沿世界 +X 方向的 3 m 上坡、1.2 m 顶部平台、3 m 下坡，兼容名称 `slope` |
+| `full` | 从出生点前方 1 m 开始，依次经过上坡、`random_rough`、`boxes` 和下坡 |
 
-楼梯和斜坡从 x=1 m 开始，默认出生点位于前方的平地。楼梯每级默认高 0.06 m、深 0.3 m，可用 `--stair-height`、`--stair-depth` 调整。斜坡默认 10°，用 `--slope-angle` 调整（大于 0°、小于 45°）；坡底与平地连续衔接。四种场景都保留无限地面，地形外的高度扫描仍能命中地面。`--scene` 优先于自动生成的地形。
+独立楼梯和斜坡从世界坐标 x=1 m 开始，默认出生点在平地。楼梯每级默认高 0.06 m、深 0.3 m，可用 `--stair-height`、`--stair-depth` 调整。独立斜坡默认 10°，用 `--slope-angle` 调整（大于 0°、小于 45°）。坡底与平地连续衔接。所有场景都保留无限地面，地形外的高度扫描仍能命中地面。`--scene` 优先于自动生成的地形。
+
+`full` 沿机器人初始朝向铺设，水平位置随 `--origin` 移动。上、下坡高差固定为 1 m，共用 `--slope-angle`。默认角度约 5.71°，对应训练坡比 0.1，每段坡的水平长度为 10 m。默认路线从出生点前方 1 m 延伸至 26 m。
+
+| 调节项 | 默认值 |
+| --- | --- |
+| 全程宽度 `--terrain-width` | 3 m |
+| 粗糙段长度 `--rough-length` | 3 m |
+| 粗糙段最大抬升 `--rough-height` | 0.015 m |
+| 粗糙高度采样间距 `--rough-grid-size` | 约 0.1 m |
+| 粗糙高度采样步长 `--rough-noise-step` | 0.005 m |
+| 方块段长度 `--boxes-length` | 2 m |
+| 方块网格边长 `--box-size` | 1 m，末端方块裁齐地形边界 |
+| 方块高度偏差上限 `--box-height` | 0.015 m，各格顶面相对 1 m 基准面随机升降 |
+
+`--seed` 固定两段随机地形的采样。报告会记录综合地形参数。`--roughness` 控制独立 `rough` 的凸起密度，`full` 用 `--rough-grid-size` 调整采样密度。
 
 ```bash
-# 平地；将 flat 换为 rough、stair 或 slop 即可切换场景
+# 平地
 bash projects/mpc_rl/scripts/mujoco.sh \
   --checkpoint logs/go2_centroidal_weights/run1/model_final.pt \
   --terrain flat --duration 30 --realtime
@@ -129,6 +162,12 @@ bash projects/mpc_rl/scripts/mujoco.sh \
 bash projects/mpc_rl/scripts/mujoco.sh \
   --checkpoint logs/go2_centroidal_weights/run1/model_final.pt \
   --terrain slop --slope-angle 10 --duration 30 --realtime
+
+# 综合地形
+bash projects/mpc_rl/scripts/mujoco.sh \
+  --checkpoint logs/go2_centroidal_weights/run1/model_final.pt \
+  --terrain full --terrain-width 3 --slope-angle 10 \
+  --rough-length 3 --boxes-length 2 --duration 100 --realtime
 
 # 出生点前方的可重复随机高度场；开启与训练同分布的观测噪声
 bash projects/mpc_rl/scripts/mujoco.sh --headless \

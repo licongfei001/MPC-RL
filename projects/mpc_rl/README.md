@@ -112,7 +112,15 @@ bash projects/mpc_rl/scripts/python.sh projects/mpc_rl/scripts/train.py \
   --log-dir logs/go2_centroidal_weights/history3
 ```
 
-`--history 1` 表示当前帧。默认训练使用平地。可组合 `--boxes`、`--random-rough`、`--pyramid-stairs`、`--pyramid-stairs-inv`、`--hf-pyramid-slope` 和 `--hf-pyramid-slope-inv`，把选中的地形与平地一起加入地形课程。`--terrain rough` 一次开启全部，`--small-terrain` 将难度行数缩减到 4，并为每种地形保留列。
+`--history 1` 表示当前帧。默认训练使用平地。可组合 `--boxes`、`--random-rough`、`--pyramid-stairs`、`--pyramid-stairs-inv`、`--hf-pyramid-slope` 和 `--hf-pyramid-slope-inv`，把选中的地形与平地一起加入训练。`--terrain rough` 一次开启全部，`--small-terrain` 将难度行数缩减到 4，并为每种地形保留列。
+
+地形的每一行对应一个难度等级。`boxes` 的高度起伏、正反金字塔坡的坡度绝对值和正反楼梯的台阶高度使用 Isaac Lab 自带的难度插值。`random_rough` 随等级提高离散噪声高度的上限。平地各行的几何形状相同。
+
+- `--terrain-curriculum` 默认开启。各环境从第 0 行出发，在回合结束时按走过的距离升降级。
+- `--terrain-curriculum-speed` 默认 `2.0`。升级所需距离是地形块长度的一半除以该值，数值越大越容易升级。`1.0` 恢复原升级距离。降级条件沿用 Isaac Lab 的规则。
+- `--no-terrain-curriculum` 关闭按表现升降级。用相同 seed 和地形参数会生成相同的地形网格。各环境启动时从全部难度行均匀抽取一个等级，之后固定在该行。
+
+例如，分别用 `--terrain rough --seed 42 --terrain-curriculum --terrain-curriculum-speed 2` 和 `--terrain rough --seed 42 --no-terrain-curriculum` 训练，其余训练参数保持相同并使用不同的 `--log-dir`。两个课程参数会记录在 `contract.json` 和 W&B 配置中。续训和回放可以通过命令行覆盖。旧 checkpoint 继续使用原来的升级距离，除非显式传入新的速度参数。
 
 `--push` 开启推扰课程，随机间隔 1–3 秒给基座水平速度加一个扰动。每轴扰动上限随控制步数从 0 增到 0.2 m/s，25,000 步到达上限。地形选择和推扰开关会保存到 `contract.json`，续训和回放默认读取这些值，也可通过地形开关、`--terrain plane` 或 `--no-push` 覆盖。
 
