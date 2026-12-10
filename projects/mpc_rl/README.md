@@ -114,6 +114,8 @@ bash projects/mpc_rl/scripts/python.sh projects/mpc_rl/scripts/train.py \
 
 `--history 1` 表示当前帧。默认训练使用平地。可组合 `--boxes`、`--random-rough`、`--pyramid-stairs`、`--pyramid-stairs-inv`、`--hf-pyramid-slope` 和 `--hf-pyramid-slope-inv`，把选中的地形与平地一起加入训练。`--terrain rough` 一次开启全部，`--small-terrain` 将难度行数缩减到 4，并为每种地形保留列。
 
+训练时用 `--boxes --boxes-angle 30` 为相邻方块的高差加上 30° 倒角。使用 `--terrain rough` 时也可指定该参数。角度相对较矮方块的水平面，单位为度，取值大于 0°、小于 90°。新训练默认使用垂直台阶。倒角角度会写入 `contract.json`，续训和回放默认沿用已保存的角度，也可用命令行覆盖。
+
 地形的每一行对应一个难度等级。`boxes` 的高度起伏、正反金字塔坡的坡度绝对值和正反楼梯的台阶高度使用 Isaac Lab 自带的难度插值。`random_rough` 随等级提高离散噪声高度的上限。平地各行的几何形状相同。
 
 - `--terrain-curriculum` 默认开启。各环境从第 0 行出发，在回合结束时按走过的距离升降级。
@@ -122,7 +124,7 @@ bash projects/mpc_rl/scripts/python.sh projects/mpc_rl/scripts/train.py \
 
 例如，分别用 `--terrain rough --seed 42 --terrain-curriculum --terrain-curriculum-speed 2` 和 `--terrain rough --seed 42 --no-terrain-curriculum` 训练，其余训练参数保持相同并使用不同的 `--log-dir`。两个课程参数会记录在 `contract.json` 和 W&B 配置中。续训和回放可以通过命令行覆盖。旧 checkpoint 继续使用原来的升级距离，除非显式传入新的速度参数。
 
-`--push` 开启推扰课程，随机间隔 1–3 秒给基座水平速度加一个扰动。每轴扰动上限随控制步数从 0 增到 0.2 m/s，25,000 步到达上限。地形选择和推扰开关会保存到 `contract.json`，续训和回放默认读取这些值，也可通过地形开关、`--terrain plane` 或 `--no-push` 覆盖。
+`--push` 在任意地形上开启随机推扰及其课程，随机间隔 10–15 秒给基座水平速度加一个扰动。每轴扰动上限随控制步数从 0 增到 0.2 m/s，25,000 步到达上限。地形选择和推扰开关会保存到 `contract.json`，续训和回放默认读取这些值，可分别通过地形参数及 `--push` 或 `--no-push` 覆盖。
 
 `--action-rate linear` 对相邻两步的 MPC 权重 scale 做差、平方并求和。`--action-rate log` 先对两步的 scale 分别取自然对数，再做差、平方并求和。两种模式都在 12 组或 48 个 scale 上求和。
 
@@ -174,7 +176,7 @@ bash projects/mpc_rl/scripts/python.sh projects/mpc_rl/scripts/play.py \
   --nominal --steps 500 --output artifacts/mpc_rl/nominal.json
 ```
 
-回放默认保留训练观测噪声和随机化，`--clean` 关闭观测噪声和 reset 外力事件；质量比较应使用相同配置并覆盖多个 seed。网络构建会消耗的 RNG 状态已恢复，避免它单独改变名义基线的环境随机序列。策略导致的异步终止和重置时刻仍可能不同。
+回放默认保留训练观测噪声和随机化，`--clean` 关闭观测噪声、reset 外力事件和随机推扰。质量比较应使用相同配置并覆盖多个 seed。网络构建会消耗的 RNG 状态已恢复，避免它单独改变名义基线的环境随机序列。策略导致的异步终止和重置时刻仍可能不同。
 
 回放自动导出 `exported/policy.pt`，其输出是策略原始动作；部署时仍需执行下面的 scale 映射、MPC 及全身力矩接口。它不是可以直接控制关节的网络。默认有限步回放结束后退出。
 

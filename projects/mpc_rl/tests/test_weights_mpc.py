@@ -21,8 +21,8 @@ from mpx_rl.weights import (ACTION_DIM, ACTION_NAMES, FIXED_LAYOUT, LAYOUT, WEIG
                             validate_nominal_diagonals, validate_scale_bounds)
 from mpx_rl.bridge import BatchedWeightMPC
 from mpx_rl.runtime import (
-    OPTIONAL_TERRAINS, add_project_args, contract, nominal_diagonals, restore_contract, selected_terrain_types,
-    terrain_curriculum_options, weight_options,
+    OPTIONAL_TERRAINS, add_project_args, boxes_angle_option, contract, nominal_diagonals, push_enabled, restore_contract,
+    selected_terrain_types, terrain_curriculum_options, weight_options,
 )
 
 
@@ -149,15 +149,18 @@ class WeightMpcTest(unittest.TestCase):
         add_project_args(parser)
         defaults = parser.parse_args([])
         self.assertEqual(selected_terrain_types(defaults), ())
-        self.assertFalse(defaults.push)
-        self.assertEqual(terrain_curriculum_options(defaults), (True, 2.0))
+        self.assertIsNone(boxes_angle_option(defaults))
+        self.assertFalse(push_enabled(defaults))
+        self.assertEqual(terrain_curriculum_options(defaults), (True, 1.0))
         saved = contract(parser.parse_args([
             "--boxes", "--random-rough", "--boxes", "--push", "--no-terrain-curriculum",
-            "--terrain-curriculum-speed", "3",
+            "--terrain-curriculum-speed", "3", "--boxes-angle", "30",
         ]))
         self.assertEqual(saved["terrain_types"], ["boxes", "random_rough"])
+        self.assertTrue(saved["push"])
         self.assertFalse(saved["terrain_curriculum"])
         self.assertEqual(saved["terrain_curriculum_speed"], 3.0)
+        self.assertEqual(saved["boxes_angle"], 30.0)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "contract.json"
             path.write_text(json.dumps(saved))
@@ -165,28 +168,39 @@ class WeightMpcTest(unittest.TestCase):
             args = parser.parse_args(checkpoint)
             restore_contract(args)
             self.assertEqual(selected_terrain_types(args), ("boxes", "random_rough"))
-            self.assertTrue(args.push)
+            self.assertTrue(push_enabled(args))
             self.assertEqual(terrain_curriculum_options(args), (False, 3.0))
+            self.assertEqual(boxes_angle_option(args), 30.0)
+            rough = parser.parse_args([*checkpoint, "--terrain", "rough", "--boxes-angle", "15"])
+            restore_contract(rough)
+            self.assertEqual(boxes_angle_option(rough), 15.0)
+            self.assertTrue(push_enabled(rough))
             override = parser.parse_args([
                 *checkpoint, "--pyramid-stairs-inv", "--no-push", "--terrain-curriculum",
                 "--terrain-curriculum-speed", "1.5",
             ])
             restore_contract(override)
             self.assertEqual(selected_terrain_types(override), ("pyramid_stairs_inv",))
-            self.assertFalse(override.push)
+            self.assertFalse(push_enabled(override))
             self.assertEqual(terrain_curriculum_options(override), (True, 1.5))
+            self.assertIsNone(boxes_angle_option(override))
 
             del saved["terrain_types"], saved["push"], saved["terrain_curriculum"], saved["terrain_curriculum_speed"]
+            del saved["boxes_angle"]
             path.write_text(json.dumps(saved))
             legacy = parser.parse_args(checkpoint)
             restore_contract(legacy)
             self.assertEqual(selected_terrain_types(legacy), OPTIONAL_TERRAINS)
-            self.assertFalse(legacy.push)
+            self.assertFalse(push_enabled(legacy))
             self.assertEqual(terrain_curriculum_options(legacy), (True, 1.0))
+            self.assertIsNone(boxes_angle_option(legacy))
 
         for speed in ("0", "-1", "nan", "inf"):
             with self.subTest(speed=speed), self.assertRaisesRegex(ValueError, "--terrain-curriculum-speed"):
                 terrain_curriculum_options(parser.parse_args(["--terrain-curriculum-speed", speed]))
+        for angle in ("0", "-1", "90", "inf", "nan"):
+            with self.subTest(angle=angle), self.assertRaisesRegex(ValueError, "--boxes-angle"):
+                boxes_angle_option(parser.parse_args(["--boxes", "--boxes-angle", angle]))
 
     def test_checkpoint_restores_weight_parameterization_and_legacy_asymmetric_bounds(self):
         parser = argparse.ArgumentParser()

@@ -6,6 +6,7 @@ import hashlib
 import math
 from pathlib import Path
 
+from .box_terrain import validate_boxes_angle
 from .weights import (
     ACTION_DIM, ACTION_NAMES, DEFAULT_SCALE_MAX, DEFAULT_WEIGHT_PARAM, WEIGHT_LAYOUT, WEIGHT_PARAMS,
     WEIGHT_SIZES, WeightParameterization, nominal_matrices, validate_nominal_diagonals,
@@ -15,6 +16,7 @@ CRITIC_FUSIONS = ("concat", "split-mlp", "temporal")
 ACTION_RATES = ("linear", "log", "sctr", "sctr-reg")
 DEFAULT_ACTION_RATE_WEIGHT = -0.01
 DEFAULT_TERRAIN_CURRICULUM_SPEED = 1.0
+DEFAULT_PUSH_VELOCITY_LIMIT = 0.5
 OPTIONAL_TERRAINS = (
     "boxes", "random_rough", "pyramid_stairs", "pyramid_stairs_inv", "hf_pyramid_slope", "hf_pyramid_slope_inv",
 )
@@ -73,8 +75,13 @@ def terrain_curriculum_options(args):
     return enabled is not False, speed
 
 
+def boxes_angle_option(args):
+    angle = validate_boxes_angle(getattr(args, "boxes_angle", None))
+    return angle if "boxes" in selected_terrain_types(args) else None
+
+
 def push_enabled(args):
-    return bool(getattr(args, "push", False)) and LOW_SPEED_TERRAINS.isdisjoint(selected_terrain_types(args))
+    return bool(getattr(args, "push", False))
 
 
 def add_project_args(parser):
@@ -96,6 +103,9 @@ def add_project_args(parser):
     for name in OPTIONAL_TERRAINS:
         parser.add_argument("--" + name.replace("_", "-"), action="append_const", const=name, dest="terrain_types",
                             help=f"Include {name} alongside the plane")
+    parser.add_argument("--boxes-angle", type=float,
+                        help="Bevel angle between box cells, in degrees (0 < angle < 90); "
+                             "applies when using --boxes or --terrain rough")
     parser.add_argument("--terrain-curriculum", action=BooleanOptionalAction,
                         help="Advance terrain levels by performance (default: on for generated terrain). "
                              "When off, sample fixed levels from the full range at startup.")
@@ -103,7 +113,7 @@ def add_project_args(parser):
                         help="Divide the original promotion distance by this factor "
                              f"(default for new runs: {DEFAULT_TERRAIN_CURRICULUM_SPEED:g})")
     parser.add_argument("--push", action=BooleanOptionalAction,
-                        help="Enable random horizontal pushes on plane or stairs-only terrain (default: off)")
+                        help="Enable random horizontal pushes and their curriculum on any terrain (default: off)")
     parser.add_argument("--robot-usd", type=str, help="Optional local mirror of the official Go2 USD")
     parser.add_argument("--small-terrain", action="store_true", help="Use a smaller terrain grid for smoke tests")
     parser.add_argument("--episode-length", type=float, default=20.0)
@@ -150,7 +160,8 @@ def build_cfg(args):
         cfg.scene.robot.spawn.usd_path = str(Path(args.robot_usd).resolve())
     terrain_curriculum, terrain_curriculum_speed = terrain_curriculum_options(args)
     cfg.configure_terrain(selected_terrain_types(args), args.small_terrain,
-                          curriculum_enabled=terrain_curriculum, curriculum_speed=terrain_curriculum_speed)
+                          curriculum_enabled=terrain_curriculum, curriculum_speed=terrain_curriculum_speed,
+                          boxes_angle=boxes_angle_option(args))
     if push_enabled(args):
         cfg.configure_push()
     return cfg, agent
@@ -226,7 +237,8 @@ def contract(args):
         "action_names": list(weights.action_names), "scale_names": list(weights.scale_names),
         "terrain": "rough" if terrain_types else "plane", "terrain_types": list(terrain_types),
         "terrain_curriculum": terrain_curriculum, "terrain_curriculum_speed": terrain_curriculum_speed,
-        "push": bool(getattr(args, "push", False)), "small_terrain": args.small_terrain, "robot_usd": args.robot_usd,
+        "boxes_angle": boxes_angle_option(args),
+        "push": push_enabled(args), "small_terrain": args.small_terrain, "robot_usd": args.robot_usd,
         "episode_length": args.episode_length, "nominal_diagonals": nominal_diagonals(args),
         "controller": controller_contract(),
     }
@@ -284,6 +296,9 @@ def restore_contract(args):
         args.terrain_types = saved.get("terrain_types")
         if args.terrain_types is None:
             args.terrain = saved["terrain"]
+    if getattr(args, "boxes_angle", None) is None and "boxes" in selected_terrain_types(args):
+        args.boxes_angle = saved.get("boxes_angle")
+    boxes_angle_option(args)
     if getattr(args, "push", None) is None:
         args.push = saved.get("push", False)
     # Older checkpoints used the original, unscaled promotion distance.

@@ -27,7 +27,7 @@ def main(args):
     terrain_types = selected_terrain_types(args)
     curriculum_enabled, curriculum_speed = terrain_curriculum_options(args)
     reduced_commands = not LOW_SPEED_TERRAINS.isdisjoint(terrain_types)
-    push = bool(args.push) and not reduced_commands
+    push = bool(args.push)
     events = cfg.events.to_dict()
     expected_events = reference.events.to_dict()
     del expected_events["push_robot"]

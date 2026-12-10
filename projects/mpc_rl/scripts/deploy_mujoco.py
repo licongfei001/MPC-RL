@@ -11,12 +11,15 @@ from pathlib import Path
 from time import perf_counter, sleep
 
 
-STEP_VEL_HOLD_SECONDS = 2
+STEP_VEL_HOLD_SECONDS = 5
 STEP_VEL_TESTS = {
     1: (0.0, 0.2, 0.4, 0.6, 0.4, 0.2, 0.0),
     2: (0.0, 0.2, 0.4, 0.6, 0.8, 0.6, 0.4, 0.2, 0.0),
     3: (0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 0.8, 0.6, 0.4, 0.2, 0.0),
 }
+PUSH_TEST_COMMANDS = {1: (0.0, 0.0, 0.0), 2: (0.2, 0.0, 0.0)}
+PUSH_TEST_TIMES = (2, 4, 6, 8, 10)
+PUSH_TEST_DURATION = PUSH_TEST_TIMES[-1] + 2
 
 
 def parser():
@@ -26,18 +29,25 @@ def parser():
     cli.add_argument("--device", choices=("cpu", "cuda:0"), default="cpu", help="Policy and MPC device; physics is native CPU MuJoCo")
     cli.add_argument("--nominal", action="store_true", help="Use unit cost scales as an MPC baseline")
     cli.add_argument("--duration", type=float,
-                     help="Maximum simulated seconds per episode (20 by default, or the step test's required duration)")
+                     help="Maximum simulated seconds per episode (20 by default, or the selected test's duration)")
     cli.add_argument("--episodes", type=int, default=1)
     cli.add_argument("--command", type=float, nargs=3, default=(0.2, 0., 0.), metavar=("VX", "VY", "WZ"),
-                     help="Initial velocity command for runs without a step velocity test")
-    step_vel_group = cli.add_mutually_exclusive_group()
+                     help="Initial velocity command for runs without a scripted test")
+    test_group = cli.add_mutually_exclusive_group()
     for test, speeds in STEP_VEL_TESTS.items():
         duration = len(speeds) * STEP_VEL_HOLD_SECONDS + 2
-        step_vel_group.add_argument(
+        test_group.add_argument(
             f"--step-vel-test-{test}", dest="step_vel_test", action="store_const", const=test,
             help=f"Flat-ground vx steps up to {max(speeds):g} m/s "
                  f"({STEP_VEL_HOLD_SECONDS} s per step, {duration} s total)",
         )
+    for test, command in PUSH_TEST_COMMANDS.items():
+        test_group.add_argument(
+            f"--push-test-{test}", dest="push_test", action="store_const", const=test,
+            help=f"Five horizontal pushes at vx={command[0]:g} m/s ({PUSH_TEST_DURATION} s total)",
+        )
+    cli.add_argument("--push-force", type=float, metavar="FRACTION",
+                     help="Fraction of the configured training push range, 0 to 1 (default: 1 in push tests)")
     cli.add_argument("--terrain", choices=("flat", "rough", "stair", "slop", "full", "plane", "slope"), default="flat",
                      help="Generated terrain; plane aliases flat, slope aliases slop")
     cli.add_argument("--rough-height", type=float,
@@ -58,6 +68,9 @@ def parser():
     cli.add_argument("--box-size", type=float, default=1.0, help="Full course box grid size in meters (default: 1)")
     cli.add_argument("--box-height", type=float, default=0.015,
                      help="Full course maximum box height deviation in meters (default: 0.015)")
+    cli.add_argument("--boxes-angle", type=float,
+                     help="Full course box bevel angle from horizontal, in degrees (0 < angle < 90); "
+                          "omit for vertical steps")
     cli.add_argument("--scene", type=Path, help="Custom complete Go2 MJCF scene, overrides generated terrain")
     cli.add_argument("--origin", type=float, nargs=3, default=(0., 0., 0.))
     cli.add_argument("--yaw", type=float, default=0.0)
@@ -98,8 +111,14 @@ def _configure_jax_cuda_root():
 
 def main(args):
     step_vel_speeds = STEP_VEL_TESTS.get(args.step_vel_test)
+    push_test = args.push_test
+    push_force = args.push_force
     initial_command = args.command
     duration = args.duration
+    if push_force is not None and not 0.0 <= push_force <= 1.0:
+        raise ValueError("--push-force must be between 0 and 1")
+    if push_force is not None and push_test is None:
+        raise ValueError("--push-force requires --push-test-1 or --push-test-2")
     if step_vel_speeds:
         if args.terrain not in ("flat", "plane") or args.scene is not None:
             raise ValueError("Step velocity tests require generated flat terrain")
@@ -108,6 +127,13 @@ def main(args):
             raise ValueError(f"--step-vel-test-{args.step_vel_test} requires --duration {test_duration}")
         duration = test_duration
         initial_command = (step_vel_speeds[0], 0.0, 0.0)
+    elif push_test:
+        if duration is not None and duration != PUSH_TEST_DURATION:
+            raise ValueError(f"--push-test-{push_test} requires --duration {PUSH_TEST_DURATION}")
+        duration = PUSH_TEST_DURATION
+        initial_command = PUSH_TEST_COMMANDS[push_test]
+        if push_force is None:
+            push_force = 1.0
     elif duration is None:
         duration = 20.0
     if not all(math.isfinite(x) for x in (*initial_command, *args.origin, args.yaw, duration,
@@ -144,7 +170,7 @@ def main(args):
     import mujoco
     from mpx.config import config_go2_cen as config_go2
     from mpx_rl.actuation import go2_joint_armature
-    from mpx_rl.runtime import restore_contract, weight_options
+    from mpx_rl.runtime import DEFAULT_PUSH_VELOCITY_LIMIT, restore_contract, weight_options
     from mpx_rl.deployment import load_deployment_spec
     from mpx_rl.bridge import BatchedWeightMPC
     from mpx_rl.mujoco_deployment import (
@@ -177,9 +203,12 @@ def main(args):
         raise ValueError("Deployment timing differs from the MPC configuration")
     if step_vel_speeds:
         steps_per_speed = round(STEP_VEL_HOLD_SECONDS / control_dt)
-        episode_steps = round(duration / control_dt)
-    else:
-        episode_steps = math.ceil(duration / control_dt)
+    scripted_test = bool(step_vel_speeds) or push_test is not None
+    episode_steps = round(duration / control_dt) if scripted_test else math.ceil(duration / control_dt)
+    if push_test:
+        push_steps = [round(t / control_dt) for t in PUSH_TEST_TIMES]
+        push_rng = np.random.default_rng(args.seed)
+        push_velocity_limit = DEFAULT_PUSH_VELOCITY_LIMIT * push_force
     rough_height, slope_angle = terrain_defaults(args.terrain, args.rough_height, args.slope_angle)
     full_terrain = {}
     if args.terrain == "full" and args.scene is None:
@@ -187,6 +216,7 @@ def main(args):
             "terrain_width": args.terrain_width, "rough_length": args.rough_length,
             "rough_grid_size": args.rough_grid_size, "rough_noise_step": args.rough_noise_step,
             "boxes_length": args.boxes_length, "box_size": args.box_size, "box_height": args.box_height,
+            "boxes_angle": args.boxes_angle,
         }
     model = make_model(Path(config_go2.model_path), physics_dt, args.terrain, args.seed, rough_height, args.scene,
                        stair_height=args.stair_height, stair_depth=args.stair_depth, slope_angle=slope_angle,
@@ -244,7 +274,7 @@ def main(args):
         nonlocal reset_requested
         if key == 82:  # R
             reset_requested = True
-        if step_vel_speeds:
+        if scripted_test:
             return
         if key == 87: commands[0] += 0.1  # W
         elif key == 83: commands[0] -= 0.1  # S
@@ -269,8 +299,8 @@ def main(args):
             viewer = mujoco.viewer.launch_passive(model, sim.data, key_callback=on_key)
             viewer.cam.distance = 2.2
             viewer.cam.elevation = -20
-            if step_vel_speeds:
-                print("[MPX] Scripted vx test. R: end/reset episode", flush=True)
+            if scripted_test:
+                print("[MPX] Scripted test. Press R to end the episode.", flush=True)
             else:
                 print("[MPX] W/S: vx, A/D: vy, Q/E: yaw rate, Space: stop, R: end/reset episode", flush=True)
         video = nullcontext() if video_path is None else record_evaluation(ffmpeg, model, video_path, control_dt)
@@ -284,6 +314,10 @@ def main(args):
                 peak_effort = 0.0
                 wall_start = perf_counter()
                 reason = "duration"
+                scheduled_pushes = {}
+                if push_test:
+                    deltas = push_rng.uniform(-push_velocity_limit, push_velocity_limit, (len(push_steps), 2))
+                    scheduled_pushes = dict(zip(push_steps, deltas))
                 for step in range(episode_steps):
                     if viewer is not None and not viewer.is_running():
                         reason, closed = "window_closed", True
@@ -303,6 +337,9 @@ def main(args):
                     elapsed = perf_counter() - started
                     timings.append(elapsed * 1000)
                     mpc_times.append(bridge.last_solve_ms)
+                    push_delta = scheduled_pushes.get(step + 1)
+                    if push_delta is not None and push_velocity_limit:
+                        sim.push_horizontal(push_delta)
                     qpos, qvel, _ = sim.measurements()
                     velocity_b = rotation(qpos[3:7]).T @ qvel[:3]
                     xy_errors.append(float(np.linalg.norm(velocity_b[:2] - commands[:2])))
@@ -315,12 +352,15 @@ def main(args):
                     if monitor is not None:
                         monitor.publish(episode, (step + 1) * control_dt, applied_scales[0].cpu().numpy(),
                                         commands.tolist())
-                    if step % args.trace_every == 0 or fallen:
-                        trace.write(json.dumps({"episode": episode, "step": step, "sim_time": (step + 1) * control_dt,
+                    if step % args.trace_every == 0 or fallen or push_delta is not None:
+                        row = {"episode": episode, "step": step, "sim_time": (step + 1) * control_dt,
                             "command": commands.tolist(), "qpos": qpos.tolist(), "qvel": qvel.tolist(),
                             "raw_action": previous_action.tolist(), "scales": scales.tolist(),
                             "mpc_torque": torque.tolist(), "motor_effort": sim.last_effort.tolist(),
-                            "control_ms": elapsed * 1000, "mpc_ms": bridge.last_solve_ms, "fallen": fallen}) + "\n")
+                            "control_ms": elapsed * 1000, "mpc_ms": bridge.last_solve_ms, "fallen": fallen}
+                        if push_delta is not None:
+                            row["push_delta_v_xy"] = push_delta.tolist()
+                        trace.write(json.dumps(row) + "\n")
                     if viewer is not None:
                         with viewer.lock():
                             viewer.cam.lookat[:] = sim.data.qpos[sim.root_qadr:sim.root_qadr + 3]
@@ -377,6 +417,8 @@ def main(args):
               "isaac_imported": any(name.startswith(("omni.", "isaacsim")) for name in __import__("sys").modules)}
     if step_vel_speeds:
         report["step_vel_test"] = args.step_vel_test
+    if push_test:
+        report.update(push_test=push_test, push_force=push_force, push_velocity_limit=push_velocity_limit)
     if video_path is not None:
         report["video"] = str(video_path)
     args.output.write_text(json.dumps(report, indent=2) + "\n")

@@ -24,7 +24,8 @@ from omni.isaac.lab.terrains.height_field import hf_terrains
 from .actions import FOOT_NAMES, MPCWeightActionCfg
 from .actuation import go2_joint_armature
 from .contact import sum_contact_patches
-from .runtime import DEFAULT_TERRAIN_CURRICULUM_SPEED, LOW_SPEED_TERRAINS
+from .runtime import DEFAULT_PUSH_VELOCITY_LIMIT, DEFAULT_TERRAIN_CURRICULUM_SPEED, LOW_SPEED_TERRAINS
+from .training_terrain import BeveledBoxesTerrainCfg
 
 
 def random_rough_curriculum(difficulty, cfg):
@@ -255,7 +256,8 @@ class Go2MPCEnvCfg(UnitreeGo2RoughEnvCfg):
         )
 
     def configure_terrain(self, terrain_types, small_terrain, *,
-                          curriculum_enabled=True, curriculum_speed=DEFAULT_TERRAIN_CURRICULUM_SPEED):
+                          curriculum_enabled=True, curriculum_speed=DEFAULT_TERRAIN_CURRICULUM_SPEED,
+                          boxes_angle=None):
         terrain = self.scene.terrain
         if not terrain_types:
             terrain.terrain_type = "plane"
@@ -268,28 +270,41 @@ class Go2MPCEnvCfg(UnitreeGo2RoughEnvCfg):
             "plane": MeshPlaneTerrainCfg(),
             **{name: generator.sub_terrains[name] for name in terrain_types},
         }
-        for sub_terrain in generator.sub_terrains.values():
-            sub_terrain.proportion = 1.0
+        # for sub_terrain in generator.sub_terrains.values():
+        #     sub_terrain.proportion = 1.0
+        terrain_weights = {
+            "plane": 0.1,
+            "boxes": 0.3,
+            "random_rough": 0.2,
+            "hf_hyramid_slope": 0.2,
+            "hf_hyramid_slope_inv": 0.2,
+        }
+        for name, sub_terrain in generator.sub_terrains.items():
+            sub_terrain.proportion = terrain_weights.get(name, 1.0)
 
         if "boxes" in terrain_types:
             # Isaac Lab scales the box-height variation with row difficulty.
             generator.size = (8.5, 8.5)
             boxes = generator.sub_terrains["boxes"]
+            if boxes_angle is not None:
+                boxes = BeveledBoxesTerrainCfg(proportion=boxes.proportion, flat_patch_sampling=boxes.flat_patch_sampling,
+                                              boxes_angle=boxes_angle)
+                generator.sub_terrains["boxes"] = boxes
             boxes.grid_width = 0.3
-            boxes.grid_height_range = (0.0, 0.03)
+            boxes.grid_height_range = (0.0, 0.05)
             boxes.holes = False
             boxes.platform_width = 2.0
 
         if "random_rough" in terrain_types:
             rough = generator.sub_terrains["random_rough"]
-            rough.noise_range = (0.0, 0.03)
+            rough.noise_range = (0.0, 0.05)
             rough.noise_step = 0.01
             rough.function = random_rough_curriculum
 
         # Both slope variants interpolate their slope magnitude by row difficulty.
         for name in ("hf_pyramid_slope", "hf_pyramid_slope_inv"):
             if name in terrain_types:
-                generator.sub_terrains[name].slope_range = (0.0, 0.2)
+                generator.sub_terrains[name].slope_range = (0.0, 0.3)
 
         if not LOW_SPEED_TERRAINS.isdisjoint(terrain_types):
             self.rewards.flat_orientation_l2.weight = -0.1 # -0.5
@@ -308,11 +323,12 @@ class Go2MPCEnvCfg(UnitreeGo2RoughEnvCfg):
 
         if small_terrain:
             generator.num_rows = 4
-            generator.num_cols = 4
+            generator.num_cols = 10
         # Isaac Lab assigns whole columns by proportion. Reserve equal room for every type.
         num_types = len(generator.sub_terrains)
-        max_cols = min(generator.num_cols, self.scene.num_envs)
-        generator.num_cols = num_types * max(1, max_cols // num_types)
+        # max_cols = min(generator.num_cols, self.scene.num_envs)
+        # generator.num_cols = num_types * max(1, max_cols // num_types)
+        generator.num_cols = 10
         # Build the same ordered terrain grid for both training conditions.
         generator.curriculum = True
         terrain.max_init_terrain_level = 0 if curriculum_enabled else None
@@ -324,11 +340,12 @@ class Go2MPCEnvCfg(UnitreeGo2RoughEnvCfg):
             self.curriculum.rotate_terrain_types = CurriculumTermCfg(func=rotate_terrain_types)
 
     def configure_push(self):
+        velocity_range = (-DEFAULT_PUSH_VELOCITY_LIMIT, DEFAULT_PUSH_VELOCITY_LIMIT)
         self.events.push_robot = EventTermCfg(
             func=mdp.push_by_setting_velocity,
             mode="interval",
-            interval_range_s=(1.0, 3.0),
-            params={"velocity_range": {"x": (0.0, 0.0), "y": (0.0, 0.0)}},
+            interval_range_s=(10.0, 15.0),
+            params={"velocity_range": {"x": velocity_range, "y": velocity_range}},
         )
         self.curriculum.push_strength = CurriculumTermCfg(func=push_strength)
 

@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 from .actuation import GO2_JOINT_NAMES as MPC_JOINTS, joint_velocity_effort
+from .box_terrain import box_bevel_rings, validate_boxes_angle
 
 OBS_FUNCTIONS = {"base_lin_vel": "base_lin_vel", "base_ang_vel": "base_ang_vel",
                  "projected_gravity": "projected_gravity", "velocity_commands": "generated_commands",
@@ -142,9 +143,18 @@ def _add_ramp(asset, parent, name, start, end, half_width, height, uphill):
                   rgba="0.45 0.5 0.4 1", friction="0.6 0.005 0.0001")
 
 
+def _add_beveled_box(asset, course, name, x0, x1, y0, y1, height, lowest, gradient, bounds, rgba):
+    center_x, center_y = (x0 + x1) / 2, (y0 + y1) / 2
+    rings = box_bevel_rings((x0, x1, y0, y1), bounds, height, lowest, gradient, bottom=0.)
+    rings[:, :, :2] -= (center_x, center_y)
+    ET.SubElement(asset, "mesh", name=name, vertex=" ".join(map(str, rings.ravel())))
+    ET.SubElement(course, "geom", name=name, type="mesh", mesh=name,
+                  pos=f"{center_x} {center_y} 0", rgba=rgba, friction="0.6 0.005 0.0001")
+
+
 def _add_full_terrain(asset, world, rng, spawn_origin, spawn_yaw, slope_angle, terrain_width,
                       rough_length, rough_height, rough_grid_size, rough_noise_step,
-                      boxes_length, box_size, box_height):
+                      boxes_length, box_size, box_height, boxes_angle):
     rise = 0.5
     half_width = terrain_width / 2
     ramp_length = rise / np.tan(np.deg2rad(slope_angle))
@@ -175,14 +185,25 @@ def _add_full_terrain(asset, world, rng, spawn_origin, spawn_yaw, slope_angle, t
     y_edges = np.arange(0., terrain_width, box_size)
     x_edges = np.append(x_edges[x_edges < boxes_length], boxes_length) + boxes_start
     y_edges = np.append(y_edges[y_edges < terrain_width], terrain_width) - half_width
+    box_tops = rise + rng.uniform(-box_height, box_height, size=(len(x_edges) - 1, len(y_edges) - 1))
+    # Extend the higher boxes down to the lowest platform so ramps overlap
+    # continuously where four cells meet.
+    bounds = (x_edges[0], x_edges[-1], y_edges[0], y_edges[-1])
+    lowest = box_tops.min()
+    gradient = np.tan(np.deg2rad(boxes_angle)) if boxes_angle is not None else None
     for i, (x0, x1) in enumerate(zip(x_edges[:-1], x_edges[1:])):
         for j, (y0, y1) in enumerate(zip(y_edges[:-1], y_edges[1:])):
-            half_height = (rise + rng.uniform(-box_height, box_height)) / 2
-            ET.SubElement(course, "geom", name=f"full_box_{i}_{j}", type="box",
-                          pos=f"{(x0 + x1) / 2} {(y0 + y1) / 2} {half_height}",
-                          size=f"{(x1 - x0) / 2} {(y1 - y0) / 2} {half_height}",
-                          rgba="0.6 0.55 0.45 1" if (i + j) % 2 == 0 else "0.5 0.45 0.35 1",
-                          friction="0.6 0.005 0.0001")
+            name = f"full_box_{i}_{j}"
+            rgba = "0.6 0.55 0.45 1" if (i + j) % 2 == 0 else "0.5 0.45 0.35 1"
+            height = box_tops[i, j]
+            if gradient is not None and height > lowest:
+                _add_beveled_box(asset, course, name, x0, x1, y0, y1, height, lowest, gradient, bounds, rgba)
+            else:
+                half_height = height / 2
+                ET.SubElement(course, "geom", name=name, type="box",
+                              pos=f"{(x0 + x1) / 2} {(y0 + y1) / 2} {half_height}",
+                              size=f"{(x1 - x0) / 2} {(y1 - y0) / 2} {half_height}",
+                              rgba=rgba, friction="0.6 0.005 0.0001")
     return heights
 
 
@@ -190,7 +211,7 @@ def make_model(robot_xml, physics_dt, terrain="flat", seed=42, rough_height=None
                *, stair_height=0.06, stair_depth=0.3, slope_angle=None,
                spawn_origin=(0., 0., 0.), spawn_yaw=0., roughness=1.0, terrain_width=3.0,
                rough_length=3.0, rough_grid_size=0.1, rough_noise_step=0.005,
-               boxes_length=2.0, box_size=1.0, box_height=0.015):
+               boxes_length=2.0, box_size=1.0, box_height=0.015, boxes_angle=None):
     """Build rough/full ahead of spawn or stairs/ramps along world +X."""
     if scene is not None:
         model = mujoco.MjModel.from_xml_path(str(scene.resolve()))
@@ -216,6 +237,7 @@ def make_model(robot_xml, physics_dt, terrain="flat", seed=42, rough_height=None
                     raise ValueError(f"--{name} must be finite and positive")
             if not np.isfinite(box_height) or not 0 <= box_height < 1:
                 raise ValueError("--box-height must be finite and in [0, 1) meters")
+            validate_boxes_angle(boxes_angle)
         root = ET.parse(robot_xml).getroot()
         compiler = root.find("compiler")
         meshdir = compiler.attrib.pop("meshdir", "")
@@ -274,7 +296,8 @@ def make_model(robot_xml, physics_dt, terrain="flat", seed=42, rough_height=None
         elif terrain == "full":
             full_heights = _add_full_terrain(
                 asset, world, np.random.default_rng(seed), spawn_origin, spawn_yaw, slope_angle, terrain_width,
-                rough_length, rough_height, rough_grid_size, rough_noise_step, boxes_length, box_size, box_height,
+                rough_length, rough_height, rough_grid_size, rough_noise_step,
+                boxes_length, box_size, box_height, boxes_angle,
             )
         model = mujoco.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
         if terrain == "rough":
@@ -386,6 +409,11 @@ class MujocoDeployment:
         self.peak_step_effort = 0.0
         if self.contact_cfg:
             self.contact_history.clear()
+        mujoco.mj_forward(self.model, self.data)
+
+    def push_horizontal(self, delta_velocity_xy):
+        """Add a world-frame velocity increment to the free joint's horizontal translation."""
+        self.data.qvel[self.root_vadr:self.root_vadr + 2] += delta_velocity_xy
         mujoco.mj_forward(self.model, self.data)
 
     def measurements(self):

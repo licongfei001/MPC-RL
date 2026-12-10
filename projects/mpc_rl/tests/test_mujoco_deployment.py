@@ -329,17 +329,17 @@ class MujocoDeploymentTest(unittest.TestCase):
     def test_full_course_default_sections_and_training_heights(self):
         model = make_model(ROBOT, .002, terrain="full")
         for name, points, expected in (
-            ("floor", [(0, 0), (.999, 0), (26.001, 0), (12, 1.501), (15, -1.501)], [0] * 5),
-            ("full_slope_up", [(1.001, 0), (6, 0), (10.999, 0)], [.0001, .5, .9999]),
-            ("full_slope_down", [(16.001, 0), (21, 0), (25.999, 0)], [.9999, .5, .0001]),
+            ("floor", [(0, 0), (.999, 0), (16.001, 0), (7, 1.501), (10, -1.501)], [0] * 5),
+            ("full_slope_up", [(1.001, 0), (3.5, 0), (5.999, 0)], [.0001, .25, .4999]),
+            ("full_slope_down", [(11.001, 0), (13.5, 0), (15.999, 0)], [.4999, .25, .0001]),
         ):
             np.testing.assert_allclose(self.terrain_heights(model, points, name), expected, atol=1e-6)
-        heights = self.terrain_heights(model, [(11.001, 0), (12, 0), (13.999, 0)], "full_rough")
-        np.testing.assert_allclose([heights[0], heights[-1]], 1, atol=.00016)
+        heights = self.terrain_heights(model, [(6.001, 0), (7, 0), (8.999, 0)], "full_rough")
+        np.testing.assert_allclose([heights[0], heights[-1]], .5, atol=.00016)
         np.testing.assert_allclose(np.unique(model.hfield_data) * .015, [0, .005, .01, .015], atol=1e-8)
-        box_centers = [(x, y) for x in (14.5, 15.5) for y in (-1, 0, 1)]
+        box_centers = [(x, y) for x in (9.5, 10.5) for y in (-1, 0, 1)]
         heights = self.terrain_heights(model, box_centers)
-        self.assertTrue(all(.985 <= z <= 1.015 for z in heights))
+        self.assertTrue(all(.485 <= z <= .515 for z in heights))
         self.assertGreater(np.ptp(heights), 0)
 
     def test_full_course_dimensions_follow_spawn_and_seed(self):
@@ -357,20 +357,54 @@ class MujocoDeploymentTest(unittest.TestCase):
         self.assertEqual((int(model.hfield_nrow[0]), int(model.hfield_ncol[0])), (13, 10))
         self.assertAlmostEqual(model.hfield_size[0, 2], .04)
 
-        ramp_length = np.sqrt(3)
+        ramp_length = np.sqrt(3) / 2
         rough_start = 1 + ramp_length
         boxes_start = rough_start + 1.8
         descent_start = boxes_start + 1.3
         heights = self.terrain_heights(model, [(3, -1 + ramp_length / 2),
                                                 (3, -2 + descent_start + ramp_length / 2)])
-        np.testing.assert_allclose(heights, [.5, .5], atol=1e-6)
+        np.testing.assert_allclose(heights, [.25, .25], atol=1e-6)
         self.terrain_heights(model, [(3 - 1.149, -2 + rough_start + .5)], "full_rough")
         heights = self.terrain_heights(model, [(3 - 1.149, -2 + boxes_start + 1.299)], "full_box_1_3")
-        self.assertLessEqual(abs(heights[0] - 1), .025)
+        self.assertLessEqual(abs(heights[0] - .5), .025)
         np.testing.assert_allclose(self.terrain_heights(
             model, [(3 - 1.151, -2 + boxes_start + .5), (3, -2 + descent_start + ramp_length + .001)],
             "floor",
         ), 0, atol=1e-6)
+
+    def test_full_box_bevels_connect_longitudinal_edges_lateral_edges_and_corners(self):
+        settings = dict(terrain="full", seed=12, terrain_width=1.6, boxes_length=1.7,
+                        spawn_origin=(3, -2, 0), spawn_yaw=np.pi / 2)
+        # The box section starts 9 m along the rotated course. The final cells are cropped.
+        centers = [(x, y) for x in (0.5, 1.35) for y in (0.5, 1.3)]
+
+        def world(points):
+            return [(3.8 - y, 7. + x) for x, y in points]
+
+        vertical = make_model(ROBOT, .002, **settings)
+        tops = np.array(self.terrain_heights(vertical, world(centers))).reshape(2, 2)
+        for angle in (10, 45):
+            with self.subTest(angle=angle):
+                beveled = make_model(ROBOT, .002, boxes_angle=angle, **settings)
+                np.testing.assert_allclose(self.terrain_heights(beveled, world(centers)), tops.ravel(), atol=1e-6)
+                gradient = np.tan(np.deg2rad(angle))
+                # Sample the full bevel profile in both axes, starting from the high cell.
+                for axis, pair in enumerate((tops[:, 0], tops[0, :])):
+                    run = abs(pair[1] - pair[0]) / gradient
+                    offsets = np.array([-.2, .25, .5, .75, 1.2]) * run * np.sign(pair[0] - pair[1])
+                    points = np.full((len(offsets), 2), .5)
+                    points[:, axis] = 1 + offsets
+                    expected = max(pair) - np.clip([-.2, .25, .5, .75, 1.2], 0, 1) * abs(pair[1] - pair[0])
+                    np.testing.assert_allclose(self.terrain_heights(beveled, world(points)), expected, atol=1e-6)
+
+                # The highest of the four platforms meets the chamfers from both axes at the corner.
+                offset = (tops.max() - np.sort(tops.ravel())[-2]) / (3 * gradient)
+                corners = [(1 + dx, 1 + dy) for dx in (-offset, offset) for dy in (-offset, offset)]
+                expected = np.full((2, 2), tops.max() - offset * gradient)
+                expected.flat[tops.argmax()] = tops.max()
+                np.testing.assert_allclose(self.terrain_heights(beveled, world(corners)), expected.ravel(), atol=1e-6)
+                np.testing.assert_allclose(self.terrain_heights(beveled, world([(1.701, .5), (.5, 1.601)])),
+                                           [.4999, 0], atol=1e-6)
 
     def test_terrain_aliases_and_invalid_settings(self):
         for terrain, alias in (("flat", "plane"), ("slop", "slope")):
@@ -385,7 +419,8 @@ class MujocoDeploymentTest(unittest.TestCase):
             with self.subTest(settings=settings), self.assertRaises(ValueError):
                 make_model(ROBOT, .002, **settings)
         for key, value in (("terrain_width", 0), ("rough_length", float("inf")), ("rough_grid_size", -1),
-                           ("rough_noise_step", 0), ("boxes_length", -1), ("box_size", 0), ("box_height", 1)):
+                           ("rough_noise_step", 0), ("boxes_length", -1), ("box_size", 0), ("box_height", 1),
+                           ("boxes_angle", 0), ("boxes_angle", 90), ("boxes_angle", float("nan"))):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"--{key.replace('_', '-')}"):
                 make_model(ROBOT, .002, terrain="full", **{key: value})
 

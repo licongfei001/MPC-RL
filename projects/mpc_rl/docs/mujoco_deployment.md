@@ -56,6 +56,19 @@ bash projects/mpc_rl/scripts/mujoco.sh --headless \
   --output artifacts/mpc_rl/mujoco/step_vel_test_3.json
 ```
 
+### 推扰测试
+
+`--push-test-1` 全程给定速度 `0 0 0`，`--push-test-2` 给定 `0.2 0 0`。每个 episode 共 12 秒，在仿真时间 2、4、6、8、10 秒各推一次。`--duration` 可省略，显式传入时须为 12。每次运行可选一项推扰或阶梯速度测试。
+
+`--push-force` 取值为 0 到 1，默认 1。每次 push 给基座世界坐标系的 X、Y 速度分别叠加一个均匀采样的增量，每轴范围为训练事件配置的 `±0.3 m/s` 乘以该比例。训练课程最终上限 `±0.2 m/s` 对应约 `--push-force 0.667`。`--push-force 0` 可运行同样的流程作为无扰动对照。`--seed` 固定随机序列，JSONL 在每个 push 时刻记录 `push_delta_v_xy`。
+
+```bash
+bash projects/mpc_rl/scripts/mujoco.sh --headless \
+  --checkpoint logs/go2_centroidal_weights/run1/model_final.pt \
+  --push-test-2 --push-force 0.5 \
+  --output artifacts/mpc_rl/mujoco/push_test_2.json
+```
+
 ### 无窗口录制视频
 
 ```bash
@@ -132,7 +145,7 @@ bash projects/mpc_rl/scripts/python.sh projects/mpc_rl/scripts/export_deployment
 
 独立楼梯和斜坡从世界坐标 x=1 m 开始，默认出生点在平地。楼梯每级默认高 0.06 m、深 0.3 m，可用 `--stair-height`、`--stair-depth` 调整。独立斜坡默认 10°，用 `--slope-angle` 调整（大于 0°、小于 45°）。坡底与平地连续衔接。所有场景都保留无限地面，地形外的高度扫描仍能命中地面。`--scene` 优先于自动生成的地形。
 
-`full` 沿机器人初始朝向铺设，水平位置随 `--origin` 移动。上、下坡高差固定为 1 m，共用 `--slope-angle`。默认角度约 5.71°，对应训练坡比 0.1，每段坡的水平长度为 10 m。默认路线从出生点前方 1 m 延伸至 26 m。
+`full` 沿机器人初始朝向铺设，水平位置随 `--origin` 移动。上、下坡高差固定为 0.5 m，共用 `--slope-angle`。默认角度约 5.71°，对应训练坡比 0.1，每段坡的水平长度为 5 m。默认路线从出生点前方 1 m 延伸至 16 m。
 
 | 调节项 | 默认值 |
 | --- | --- |
@@ -143,7 +156,10 @@ bash projects/mpc_rl/scripts/python.sh projects/mpc_rl/scripts/export_deployment
 | 粗糙高度采样步长 `--rough-noise-step` | 0.005 m |
 | 方块段长度 `--boxes-length` | 2 m |
 | 方块网格边长 `--box-size` | 1 m，末端方块裁齐地形边界 |
-| 方块高度偏差上限 `--box-height` | 0.015 m，各格顶面相对 1 m 基准面随机升降 |
+| 方块高度偏差上限 `--box-height` | 0.015 m，各格顶面相对 0.5 m 基准面随机升降 |
+| 方块间倒角 `--boxes-angle` | 默认使用垂直台阶，指定角度后启用倒角 |
+
+`--boxes-angle` 是倒角斜面与较矮方块水平顶面的夹角，单位为度，取值大于 0°、小于 90°。有高差的相邻方块沿纵向和横向连续衔接，倒角的水平长度等于高差除以角度的正切。角度越小，倒角越长，较矮方块的平顶面积也可能随之缩小。
 
 `--seed` 固定两段随机地形的采样。报告会记录综合地形参数。`--roughness` 控制独立 `rough` 的凸起密度，`full` 用 `--rough-grid-size` 调整采样密度。
 
@@ -167,7 +183,7 @@ bash projects/mpc_rl/scripts/mujoco.sh \
 bash projects/mpc_rl/scripts/mujoco.sh \
   --checkpoint logs/go2_centroidal_weights/run1/model_final.pt \
   --terrain full --terrain-width 3 --slope-angle 10 \
-  --rough-length 3 --boxes-length 2 --duration 100 --realtime
+  --rough-length 3 --boxes-length 2 --boxes-angle 30 --duration 100 --realtime
 
 # 出生点前方的可重复随机高度场；开启与训练同分布的观测噪声
 bash projects/mpc_rl/scripts/mujoco.sh --headless \
