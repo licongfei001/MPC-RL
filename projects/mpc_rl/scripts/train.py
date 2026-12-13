@@ -107,6 +107,7 @@ def main(args, app):
             raise RuntimeError("PPO did not update actor parameters")
         fusion, trajectories = critic_options(args)
         report = {"dynamics_model": "cen", "actor_parameter_l2_change": delta, "mpc_batch_solves": term.bridge.solve_calls,
+                  "foot_tracking_frame": term.bridge.mpc.foot_tracking_frame,
                   "mpc_reset_counts": term.bridge.reset_count.tolist(), "num_envs": env.num_envs,
                   "num_observations": env.num_obs, "num_critic_observations": env.num_privileged_obs or env.num_obs,
                   "critic_fusion": fusion, "critic_mpc_trajectories": trajectories,

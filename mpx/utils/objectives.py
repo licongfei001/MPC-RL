@@ -79,7 +79,8 @@ def quadruped_srbd_hessian_gn(n_contact,W,reference,x, u, t):
     W_res = jax.scipy.linalg.block_diag(W["pos"], W["rot"], W["vel"], W["omega"], W["grf"])
     return J_x(x,u).T@W_res@J_x(x,u), J_u(x,u).T@W_res@J_u(x,u) + H_constraint, J_x(x,u).T@W_res@J_u(x,u)
 
-def _centroidal_residual(model, mjx_model, contact_id, n_joints, N, reference, x, u, t):
+def _centroidal_residual(model, mjx_model, contact_id, n_joints, N, reference, x, u, t,
+                         *, foot_tracking_frame="world"):
     """Unweighted least-squares residual, shared by the cost and Gauss-Newton."""
     qpos = x[:7 + n_joints]
     momentum = x[7 + n_joints:]
@@ -92,12 +93,13 @@ def _centroidal_residual(model, mjx_model, contact_id, n_joints, N, reference, x
     linear_momentum_error = momentum[:3] - reference['dp'][t]
     angular_momentum_error = momentum[3:] - reference['omega'][t]
     contact = reference['contact'][t]
-    force = u[n_joints:]
-    active_force = force * jnp.repeat(contact, 3)
-    force_error = active_force - reference['grf'][t] * jnp.repeat(contact, 3)
-    # Inactive force controls have no dynamical effect; regularize them to zero.
-    inactive_force = force - active_force
-    foot_error = data.geom_xpos[jnp.asarray(contact_id)].reshape(-1) - reference['foot'][t]
+    force_error = (u[n_joints:] - reference['grf'][t]) * jnp.repeat(contact, 3)
+    foot_error = data.geom_xpos[jnp.asarray(contact_id)] - reference['foot'][t].reshape(-1, 3)
+    if foot_tracking_frame == "body":
+        # Row vectors: e_world @ R_WB is R_WB.T @ e_world in column notation.
+        foot_error = foot_error @ math.quat_to_mat(qpos[3:7])
+    elif foot_tracking_frame != "world":
+        raise ValueError("foot_tracking_frame must be 'world' or 'body'")
     jacobian = jnp.concatenate([
         mjx.jac(mjx_model, data, data.geom_xpos[geom_id], int(model.geom_bodyid[geom_id]))[0]
         for geom_id in contact_id
@@ -108,28 +110,28 @@ def _centroidal_residual(model, mjx_model, contact_id, n_joints, N, reference, x
     stage = jnp.where(t == N, 0.0, 1.0)
     return jnp.concatenate([
         pos_error, rot_error, joint_error, linear_momentum_error, angular_momentum_error,
-        stage * joint_velocity, stage * foot_error,
-        stage * force_error, stage * inactive_force,
-        stage * stance_velocity,
+        stage * joint_velocity, stage * foot_error.reshape(-1),
+        stage * force_error, stage * stance_velocity,
     ])
 
 
 def _centroidal_weights(W):
-    # RL may scale force tracking while the inactive-contact soft penalty stays
-    # fixed. Fall back to the shared weight for existing non-RL callers.
-    inactive_grf = W.get('inactive_grf', W['grf'])
+    # Whole-body configs reused by the centroidal wrapper have one contact weight.
+    tracking = W['foot_tracking'] if 'foot_tracking' in W else W['contact']
+    slip = W['foot_slip'] if 'foot_slip' in W else W['contact']
     return jax.scipy.linalg.block_diag(
         W['pos'], W['rot'], W['q'], W['vel'], W['omega'],
-        W['dq'], W['contact'], W['grf'], inactive_grf, W['contact'],
+        W['dq'], tracking, W['grf'], slip,
     )
 
 
 def quadruped_centroidal_input_quadratic(
-    model, mjx_model, contact_id, n_joints, N, W, reference, X, U, dU,
+    model, mjx_model, contact_id, n_joints, N, W, reference, X, U, dU, *, foot_tracking_frame="world",
 ):
     """Measure an input perturbation in the MPC's least-squares metric at fixed states."""
     def residuals(controls):
-        residual = partial(_centroidal_residual, model, mjx_model, contact_id, n_joints, N, reference)
+        residual = partial(_centroidal_residual, model, mjx_model, contact_id, n_joints, N, reference,
+                           foot_tracking_frame=foot_tracking_frame)
         return jax.vmap(residual)(X[:-1], controls, jnp.arange(N))
 
     _, delta = jax.jvp(residuals, (U,), (dU,))
@@ -140,9 +142,11 @@ def _centroidal_friction(force):
     return 0.5 * force[2::3] - jnp.sqrt(force[::3] ** 2 + force[1::3] ** 2 + 1e-2)
 
 
-def quadruped_centroidal_obj(model, mjx_model, contact_id, n_joints, N, W, reference, x, u, t):
+def quadruped_centroidal_obj(model, mjx_model, contact_id, n_joints, N, W, reference, x, u, t,
+                             *, foot_tracking_frame="world"):
     """Track pose, velocity, joints, feet and forces; terminal control is unused."""
-    residual = _centroidal_residual(model, mjx_model, contact_id, n_joints, N, reference, x, u, t)
+    residual = _centroidal_residual(model, mjx_model, contact_id, n_joints, N, reference, x, u, t,
+                                    foot_tracking_frame=foot_tracking_frame)
     contact = reference['contact'][t]
     friction = _centroidal_friction(u[n_joints:] * jnp.repeat(contact, 3))
     barrier = jnp.where(t == N, 0.0, jnp.sum(penalty(friction) * contact))
@@ -150,7 +154,7 @@ def quadruped_centroidal_obj(model, mjx_model, contact_id, n_joints, N, W, refer
 
 
 def quadruped_centroidal_hessian_gn(model, mjx_model, contact_id, n_joints, N,
-                                    W, reference, x, u, t):
+                                    W, reference, x, u, t, *, foot_tracking_frame="world"):
     """PSD curvature using first derivatives of tracking residuals.
 
     Exact residual Hessians are costly and can make the Riccati Cholesky fail
@@ -160,6 +164,7 @@ def quadruped_centroidal_hessian_gn(model, mjx_model, contact_id, n_joints, N,
     n = x.size
     residual = lambda z: _centroidal_residual(
         model, mjx_model, contact_id, n_joints, N, reference, z[:n], z[n:], t,
+        foot_tracking_frame=foot_tracking_frame,
     )
     jacobian = jax.jacfwd(residual)(jnp.concatenate([x, u]))
     hessian = jacobian.T @ _centroidal_weights(W) @ jacobian

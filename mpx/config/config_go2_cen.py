@@ -52,6 +52,10 @@ leg_slice = foot_slice
 u_ref = jnp.zeros(m)  # Reference controls (concatenated torques)
 
 
+# Resolve the world-space tracking error along world or predicted base axes.
+# Stance slip is always measured in world coordinates.
+foot_tracking_frame = "world"  # "world" or "body"
+
 ## Around Nominal Weights
 W_NOMINAL = {
     "pos": jnp.diag(jnp.array([0, 0, 3000])),
@@ -60,7 +64,8 @@ W_NOMINAL = {
     "vel": jnp.diag(jnp.array([5., 5., 5000.])),
     "omega": jnp.eye(3) * 1e2,
     "dq": jnp.eye(n_joints) * 1e-1,
-    "contact": jnp.diag(jnp.tile(jnp.array([1e4, 1e4, 1e5]), n_contact)),
+    "foot_tracking": jnp.diag(jnp.tile(jnp.array([1e4, 1e4, 1e5]), n_contact)),
+    "foot_slip": jnp.diag(jnp.tile(jnp.array([1e4, 1e4, 1e5]), n_contact)),
     "tau": jnp.eye(n_joints) * 1e-1,
     "grf": jnp.eye(3 * n_contact) * 1e-2,
 }
@@ -75,10 +80,11 @@ Qdq   = jnp.diag(jnp.ones(n_joints))  # Cost matrix for joint angle derivatives
 Qtau  = jnp.diag(jnp.ones(n_joints))  # Cost matrix for torques
 Q_grf = jnp.diag(jnp.ones(3*n_contact))  # Cost matrix for ground reaction forces
 
-# For the leg contact cost, repeat the unit cost for each contact point.
-Qleg = jnp.diag(jnp.tile(jnp.array([10,10,10]),n_contact))
+Qfoot_tracking = 1.0 * jnp.eye(3 * n_contact)
+Qfoot_slip = 1.0 * jnp.eye(3 * n_contact)
 
-W = {"pos": Qp, "rot": Qrot, "q": Qq, "vel": Qdp, "omega": Qomega, "dq": Qdq, "contact": Qleg, "tau": Qtau, "grf": Q_grf}
+W = {"pos": Qp, "rot": Qrot, "q": Qq, "vel": Qdp, "omega": Qomega, "dq": Qdq,
+     "foot_tracking": Qfoot_tracking, "foot_slip": Qfoot_slip, "tau": Qtau, "grf": Q_grf}
 
 use_terrain_estimation = False  # Flag to use terrain estimation
 

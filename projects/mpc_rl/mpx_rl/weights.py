@@ -1,6 +1,5 @@
 """Policy action parameterization for centroidal MPC cost scales.
 
-Contact/foot and inactive-force soft penalties have fixed nominal weights.
 Off-diagonal entries are zero; multiplicative scaling preserves zero baselines.
 """
 
@@ -8,9 +7,7 @@ import math
 from functools import lru_cache
 
 LAYOUT = (("pos", 3), ("rot", 3), ("vel", 3), ("omega", 3), ("grf", 12),
-          ("q", 12), ("dq", 12))
-FIXED_LAYOUT = (("contact", 12), ("inactive_grf", 12))
-WEIGHT_LAYOUT = LAYOUT + FIXED_LAYOUT
+          ("q", 12), ("dq", 12), ("foot_tracking", 12), ("foot_slip", 12))
 ACTION_DIM = sum(size for _, size in LAYOUT)
 ACTION_NAMES = tuple(
     f"{name}.{axis}" for name, size in LAYOUT
@@ -18,12 +15,14 @@ ACTION_NAMES = tuple(
                  tuple(f"{leg}.{a}" for leg in ("FL", "FR", "RL", "RR")
                        for a in (("hip", "thigh", "calf") if name in ("q", "dq") else ("x", "y", "z"))))
 )
-GROUP_NAMES = ("pos.xy", "pos.z", "rot.xy", "rot.z", "q.hip_thigh", "q.calf",
-               "linear_momentum.xy", "linear_momentum.z", "angular_momentum.xy",
-               "angular_momentum.z", "dq", "grf")
+GROUP_NAMES = ("pos.xy", "pos.z", "rot.xy", "rot.z",
+               "linear_momentum.xy", "linear_momentum.z",
+               "angular_momentum.xy", "angular_momentum.z", "grf", "q", "dq",
+               "foot_tracking.xy", "foot_tracking.z", "foot_slip.xy", "foot_slip.z")
 _GROUPS_BY_COST = {
-    "pos": (0, 0, 1), "rot": (2, 2, 3), "vel": (6, 6, 7), "omega": (8, 8, 9),
-    "grf": (11,) * 12, "q": (4, 4, 5) * 4, "dq": (10,) * 12,
+    "pos": (0, 0, 1), "rot": (2, 2, 3), "vel": (4, 4, 5), "omega": (6, 6, 7),
+    "grf": (8,) * 12, "q": (9,) * 12, "dq": (10,) * 12,
+    "foot_tracking": (11, 11, 12) * 4, "foot_slip": (13, 13, 14) * 4,
 }
 WEIGHT_SIZES = (ACTION_DIM, len(GROUP_NAMES))
 WEIGHT_PARAMS = ("linear", "piecewise-log", "blp", "solp")
@@ -37,21 +36,18 @@ def validate_scale_bounds(minimum, maximum):
 
 
 def validate_nominal_diagonals(values):
-    if set(values) != {key for key, _ in WEIGHT_LAYOUT}:
-        raise ValueError("Nominal weights must contain exactly " + ", ".join(key for key, _ in WEIGHT_LAYOUT))
-    for key, size in WEIGHT_LAYOUT:
+    if set(values) != {key for key, _ in LAYOUT}:
+        raise ValueError("Nominal weights must contain exactly " + ", ".join(key for key, _ in LAYOUT))
+    for key, size in LAYOUT:
         if len(values[key]) != size or not all(math.isfinite(v) and v >= 0 for v in values[key]):
             raise ValueError(f"{key} needs {size} finite nonnegative diagonal weights")
-    for key in ("grf", "inactive_grf"):
-        if not all(v > 0 for v in values[key]):
-            raise ValueError(f"{key} weights must be strictly positive")
+    if not all(v > 0 for v in values["grf"]):
+        raise ValueError("grf weights must be strictly positive")
 
 
 def nominal_matrices(config_weights):
-    """Select all costs and separate the formerly shared force penalty."""
-    result = {key: config_weights[key] for key, _ in WEIGHT_LAYOUT if key != "inactive_grf"}
-    result["inactive_grf"] = config_weights.get("inactive_grf", config_weights["grf"])
-    return result
+    """Select the centroidal costs in policy order."""
+    return {key: config_weights[key] for key, _ in LAYOUT}
 
 
 def config_weight_diagonals(config_weights):
@@ -101,22 +97,15 @@ def _group_indices(device):
 
 class WeightParameterization:
     def __init__(self, weight_size=ACTION_DIM, weight_param=DEFAULT_WEIGHT_PARAM,
-                 scale_max=DEFAULT_SCALE_MAX, *, legacy_scale_min=None):
+                 scale_max=DEFAULT_SCALE_MAX):
         if weight_size not in WEIGHT_SIZES or weight_param not in WEIGHT_PARAMS:
             raise ValueError(f"Unsupported weight size or parameterization: {weight_size}, {weight_param}")
         if not math.isfinite(scale_max) or scale_max <= 1:
             raise ValueError("scale-max must be finite and greater than 1")
-        scale_min = 1 / scale_max
-        if legacy_scale_min is not None:
-            if weight_param != "piecewise-log" or weight_size != ACTION_DIM:
-                raise ValueError("Saved lower bounds require the legacy 48-dimensional piecewise-log mapping")
-            validate_scale_bounds(legacy_scale_min, scale_max)
-            scale_min = legacy_scale_min
         self.weight_size = weight_size
         self.weight_param = weight_param
         self.scale_max = scale_max
-        self.scale_min = scale_min
-        self.legacy_scale_min = legacy_scale_min
+        self.scale_min = 1 / scale_max
         self.beta = math.log(scale_max)
         self.scale_names = ACTION_NAMES if weight_size == ACTION_DIM else GROUP_NAMES
         self.action_dim = weight_size - 1 if weight_param == "solp" else weight_size
@@ -124,11 +113,8 @@ class WeightParameterization:
                              if weight_param == "solp" else self.scale_names)
 
     def metadata(self):
-        settings = {"weight_size": self.weight_size, "weight_param": self.weight_param,
-                    "scale_max": self.scale_max, "num_actions": self.action_dim}
-        if self.legacy_scale_min is not None:
-            settings["legacy_scale_min"] = self.legacy_scale_min
-        return settings
+        return {"weight_size": self.weight_size, "weight_param": self.weight_param,
+                "scale_max": self.scale_max, "num_actions": self.action_dim}
 
     def __call__(self, actions):
         if actions.shape[-1] != self.action_dim:
@@ -146,7 +132,7 @@ class WeightParameterization:
         return self.scale_min + (self.scale_max - self.scale_min) * ((bounded + 1) * 0.5)
 
     def expand(self, scales):
-        """Broadcast group scales to the 48 MPC diagonal entries in LAYOUT order."""
+        """Broadcast group scales to the 72 MPC diagonal entries in LAYOUT order."""
         if self.weight_size == ACTION_DIM:
             return scales
         return scales.index_select(-1, _group_indices(scales.device))

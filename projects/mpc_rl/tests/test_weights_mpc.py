@@ -16,7 +16,7 @@ import yaml
 
 from mpx.config import config_go2_cen as cfg
 from mpx.utils.mpc_wrapper_cen import CentroidalMPCWrapper
-from mpx_rl.weights import (ACTION_DIM, ACTION_NAMES, FIXED_LAYOUT, LAYOUT, WEIGHT_LAYOUT,
+from mpx_rl.weights import (ACTION_DIM, ACTION_NAMES, LAYOUT, WEIGHT_SIZES,
                             WeightParameterization, actions_to_scales, nominal_matrices, scale_weights,
                             validate_nominal_diagonals, validate_scale_bounds)
 from mpx_rl.bridge import BatchedWeightMPC
@@ -28,12 +28,16 @@ from mpx_rl.runtime import (
 
 class WeightMpcTest(unittest.TestCase):
     def test_action_scale_abi(self):
-        self.assertEqual(ACTION_DIM, 48)
-        self.assertEqual(len(set(ACTION_NAMES)), 48)
+        self.assertEqual(ACTION_DIM, 72)
+        self.assertEqual(len(set(ACTION_NAMES)), 72)
         self.assertEqual(ACTION_NAMES[24], "q.FL.hip")
         self.assertEqual(ACTION_NAMES[35], "q.RR.calf")
         self.assertEqual(ACTION_NAMES[36], "dq.FL.hip")
-        self.assertEqual(ACTION_NAMES[-1], "dq.RR.calf")
+        self.assertEqual(ACTION_NAMES[47], "dq.RR.calf")
+        self.assertEqual(ACTION_NAMES[48], "foot_tracking.FL.x")
+        self.assertEqual(ACTION_NAMES[59], "foot_tracking.RR.z")
+        self.assertEqual(ACTION_NAMES[60], "foot_slip.FL.x")
+        self.assertEqual(ACTION_NAMES[71], "foot_slip.RR.z")
         self.assertFalse(any(name.startswith(("contact.", "inactive_grf.")) for name in ACTION_NAMES))
         for limits in ((0, 4), (1, 4), (0.25, float("inf")), (0.25, 0.5)):
             with self.assertRaises(ValueError):
@@ -43,7 +47,7 @@ class WeightMpcTest(unittest.TestCase):
         np.testing.assert_allclose(values, [0.1, 1., 10.], rtol=1e-6)
 
     def test_linear_and_log_scale_parameterizations(self):
-        for size in (12, 48):
+        for size in WEIGHT_SIZES:
             actions = torch.tensor([-100., 0., 100.]).unsqueeze(-1).expand(-1, size)
             linear = WeightParameterization(size, "linear", 5.0)
             torch.testing.assert_close(linear(actions)[:, 0], torch.tensor([0.2, 2.6, 5.0]))
@@ -54,13 +58,14 @@ class WeightMpcTest(unittest.TestCase):
             torch.testing.assert_close(blp(interior), piecewise(interior))
 
     def test_group_scales_expand_in_mpc_order(self):
-        expected = [1, 1, 2, 3, 3, 4, 7, 7, 8, 9, 9, 10] + [12] * 12 + [5, 5, 6] * 4 + [11] * 12
-        group = WeightParameterization(12)
-        scales = torch.arange(1, 13).expand(2, -1)
+        expected = ([1, 1, 2, 3, 3, 4, 5, 5, 6, 7, 7, 8] + [9] * 12 + [10] * 12 + [11] * 12
+                    + [12, 12, 13] * 4 + [14, 14, 15] * 4)
+        group = WeightParameterization(15)
+        scales = torch.arange(1, 16).expand(2, -1)
         torch.testing.assert_close(group.expand(scales), torch.tensor(expected).expand(2, -1))
 
     def test_solp_uses_orthonormal_zero_sum_basis_and_caps_each_sample(self):
-        for size in (12, 48):
+        for size in WEIGHT_SIZES:
             solp = WeightParameterization(size, "solp", 5.0)
             self.assertEqual(solp.action_dim, size - 1)
             unit = torch.eye(size - 1, dtype=torch.float64)
@@ -80,11 +85,11 @@ class WeightMpcTest(unittest.TestCase):
 
     def test_nominal_weight_configuration(self):
         matrices = nominal_matrices(cfg.W)
-        values = {key: np.diag(matrices[key]).tolist() for key, _ in WEIGHT_LAYOUT}
+        values = {key: np.diag(matrices[key]).tolist() for key, _ in LAYOUT}
         validate_nominal_diagonals(values)
         for bad in ({}, dict(values, pos=[1]), dict(values, omega=[-1, 1, 1]),
                     dict(values, grf=[0] * 12), dict(values, q=[float("nan")] * 12),
-                    dict(values, dq=[1]), dict(values, contact=[-1] * 12),
+                    dict(values, dq=[1]), dict(values, foot_tracking=[-1] * 12), dict(values, foot_slip=[1]),
                     dict(values, inactive_grf=[0] * 12), dict(values, tau=[1] * 12)):
             with self.assertRaises(ValueError):
                 validate_nominal_diagonals(bad)
@@ -92,7 +97,7 @@ class WeightMpcTest(unittest.TestCase):
         add_project_args(parser)
         path = Path(__file__).resolve().parents[1] / "config/nominal_weights.yaml"
         actual = nominal_diagonals(parser.parse_args([]))
-        for key, _ in WEIGHT_LAYOUT:
+        for key, _ in LAYOUT:
             np.testing.assert_allclose(actual[key], values[key])
         override = nominal_diagonals(parser.parse_args(["--nominal-weights", str(path)]))
         self.assertEqual(override, yaml.safe_load(path.read_text()))
@@ -105,9 +110,9 @@ class WeightMpcTest(unittest.TestCase):
         args.action_rate, args.action_rate_weight = "sctr", -0.2
         saved = contract(args)
         self.assertEqual(saved["controller"]["dynamics_model"], "cen")
-        # Fixed penalties are saved/restored too, independently of policy weights.
-        saved["nominal_diagonals"]["contact"] = [123.] * 12
-        saved["nominal_diagonals"]["inactive_grf"] = [.03] * 12
+        self.assertEqual(saved["controller"]["foot_tracking_frame"], cfg.foot_tracking_frame)
+        saved["nominal_diagonals"]["foot_tracking"] = [123.] * 12
+        saved["nominal_diagonals"]["foot_slip"] = [.03] * 12
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "contract.json"
             path.write_text(json.dumps(saved))
@@ -122,10 +127,37 @@ class WeightMpcTest(unittest.TestCase):
             self.assertEqual(args.critic_fusion, "temporal")
             self.assertTrue(args.critic_mpc_trajectories)
             self.assertEqual((args.action_rate, args.action_rate_weight), ("sctr", -0.2))
+            with patch.object(cfg, "foot_tracking_frame", "body" if cfg.foot_tracking_frame == "world" else "world"):
+                with self.assertRaisesRegex(ValueError, "foot_tracking_frame"):
+                    restore_contract(args)
             saved["controller"]["model_sha256"] = "different-model"
             path.write_text(json.dumps(saved))
             with self.assertRaises(ValueError):
                 restore_contract(args)
+
+    def test_mpc_failure_weight_defaults_and_checkpoint_overrides(self):
+        parser = argparse.ArgumentParser()
+        add_project_args(parser)
+        self.assertEqual(contract(parser.parse_args([]))["mpc_failure_weight"], -10.0)
+        for value in ("1", "nan", "inf"):
+            with self.assertRaisesRegex(ValueError, "--mpc-failure-weight"):
+                contract(parser.parse_args(["--mpc-failure-weight", value]))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "contract.json"
+            saved = contract(parser.parse_args(["--mpc-failure-weight", "-7"]))
+            path.write_text(json.dumps(saved))
+            checkpoint = ["--checkpoint", str(path.with_name("model.pt"))]
+            args = parser.parse_args(checkpoint)
+            restore_contract(args)
+            self.assertEqual(args.mpc_failure_weight, -7.0)
+            args = parser.parse_args([*checkpoint, "--mpc-failure-weight", "0"])
+            restore_contract(args)
+            self.assertEqual(args.mpc_failure_weight, 0.0)
+            del saved["mpc_failure_weight"]
+            path.write_text(json.dumps(saved))
+            args = parser.parse_args(checkpoint)
+            restore_contract(args)
+            self.assertEqual(args.mpc_failure_weight, -10.0)
 
     def test_checkpoint_rejects_old_action_spaces_or_missing_controller(self):
         parser = argparse.ArgumentParser()
@@ -202,13 +234,13 @@ class WeightMpcTest(unittest.TestCase):
             with self.subTest(angle=angle), self.assertRaisesRegex(ValueError, "--boxes-angle"):
                 boxes_angle_option(parser.parse_args(["--boxes", "--boxes-angle", angle]))
 
-    def test_checkpoint_restores_weight_parameterization_and_legacy_asymmetric_bounds(self):
+    def test_checkpoint_restores_weight_parameterization_and_rejects_old_layouts(self):
         parser = argparse.ArgumentParser()
         add_project_args(parser)
-        args = parser.parse_args(["--weight-size", "12", "--weight-param", "solp", "--scale-max", "7"])
+        args = parser.parse_args(["--weight-size", "15", "--weight-param", "solp", "--scale-max", "7"])
         saved = contract(args)
-        self.assertEqual(len(saved["action_names"]), 11)
-        self.assertEqual(len(saved["scale_names"]), 12)
+        self.assertEqual(len(saved["action_names"]), 14)
+        self.assertEqual(len(saved["scale_names"]), 15)
         self.assertNotIn("scale_min", saved)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "contract.json"
@@ -216,21 +248,15 @@ class WeightMpcTest(unittest.TestCase):
             restored = argparse.Namespace(checkpoint=path.with_name("model.pt"))
             restore_contract(restored)
             weights = weight_options(restored)
-            self.assertEqual((weights.weight_size, weights.weight_param, weights.scale_max), (12, "solp", 7))
+            self.assertEqual((weights.weight_size, weights.weight_param, weights.scale_max), (15, "solp", 7))
             with self.assertRaisesRegex(ValueError, "weight_size"):
-                restore_contract(argparse.Namespace(checkpoint=restored.checkpoint, weight_size=48))
+                restore_contract(argparse.Namespace(checkpoint=restored.checkpoint, weight_size=72))
 
-            saved.update(action_names=list(ACTION_NAMES), scale_min=1e-5, scale_max=10000.0)
-            for schema in (3, 4):
+            for schema in (3, 4, 5):
                 saved["schema"] = schema
                 path.write_text(json.dumps(saved))
-                legacy = argparse.Namespace(checkpoint=restored.checkpoint, nominal_weights=None)
-                restore_contract(legacy)
-                self.assertEqual(legacy.legacy_observations, schema == 3)
-                weights = weight_options(legacy)
-                self.assertEqual((weights.weight_size, weights.weight_param), (48, "piecewise-log"))
-                self.assertEqual((weights.scale_min, weights.scale_max), (1e-5, 10000.0))
-                self.assertEqual(contract(legacy)["legacy_scale_min"], 1e-5)
+                with self.assertRaisesRegex(ValueError, "retraining"):
+                    restore_contract(restored)
 
     def test_default_bridge_uses_centroidal_config_and_solver_dimensions(self):
         bridge = BatchedWeightMPC(1, device="cpu")
@@ -238,7 +264,7 @@ class WeightMpcTest(unittest.TestCase):
         self.assertIs(bridge.mpc.config, cfg)
         self.assertEqual(bridge.data.X0.shape, (1, cfg.N + 1, 25))
         self.assertEqual(bridge.data.U0.shape, (1, cfg.N, 24))
-        self.assertEqual(set(bridge.nominal), {key for key, _ in WEIGHT_LAYOUT})
+        self.assertEqual(set(bridge.nominal), {key for key, _ in LAYOUT})
 
     def test_every_diagonal_has_its_own_scale_and_zero_weights_stay_zero(self):
         scales = jnp.arange(1, ACTION_DIM + 1, dtype=jnp.float32)
@@ -253,14 +279,42 @@ class WeightMpcTest(unittest.TestCase):
         self.assertEqual(float(actual["pos"][0, 0]), 0.0)
         self.assertEqual(float(actual["rot"][2, 2]), 0.0)
 
-    def test_soft_penalties_stay_fixed_under_batched_policy_scales(self):
+    def test_independent_foot_weights_under_batched_policy_scales(self):
         nominal = nominal_matrices(cfg.W)
-        scales = jnp.stack([jnp.ones(ACTION_DIM), jnp.linspace(.1, 10., ACTION_DIM)])
+        scales = jnp.ones((2, ACTION_DIM)).at[0, 48:60].set(2.).at[1, 60:].set(3.)
         actual = jax.jit(jax.vmap(lambda s: scale_weights(nominal, s)))(scales)
-        for key, _ in FIXED_LAYOUT:
-            np.testing.assert_array_equal(actual[key], jnp.stack([nominal[key]] * 2))
-        # Force tracking changes, while the formerly shared inactive penalty does not.
-        self.assertFalse(np.array_equal(actual["grf"][0], actual["grf"][1]))
+        for key, multiples in (("foot_tracking", (2, 1)), ("foot_slip", (1, 3)), ("grf", (1, 1))):
+            np.testing.assert_array_equal(actual[key], jnp.stack([nominal[key] * k for k in multiples]))
+
+    def test_tracking_frame_rotates_only_position_error_and_its_curvature(self):
+        # A 45 degree pitch mixes world x and z. Nonzero errors on both
+        # axes distinguish R from R.T even after squaring.
+        quat = jnp.array([np.cos(np.pi / 8), 0., np.sin(np.pi / 8), 0.])
+        with patch.object(cfg, "foot_tracking_frame", "world"):
+            world = CentroidalMPCWrapper(cfg)
+        with patch.object(cfg, "foot_tracking_frame", "body"):
+            body = CentroidalMPCWrapper(cfg)
+        measured = world.initial_state.at[3:7].set(quat).at[world.qvel_slice.start].set(1.)
+        state = world.solver_state(measured)
+        feet = world.foot_positions(state[:19])
+        ref = {"p": state[None, :3], "quat": cfg.quat0[None], "q": cfg.q0[None],
+               "dp": jnp.zeros((1, 3)), "omega": jnp.zeros((1, 3)), "grf": jnp.zeros((1, 12)),
+               "contact": jnp.zeros((1, 4)), "foot": feet.at[0].add(-1.).at[2].add(-2.)[None]}
+        zero = {key: jnp.zeros_like(w) for key, w in nominal_matrices(cfg.W).items()}
+        weights = dict(zero, foot_tracking=jnp.diag(jnp.array([2., 0., 4.] + [0.] * 9)))
+        u = jnp.zeros(24)
+        np.testing.assert_allclose(world.cost(weights, ref, state, u, 0), 9., rtol=1e-5)
+        np.testing.assert_allclose(body.cost(weights, ref, state, u, 0), 9.5, rtol=1e-5)
+        h_xx, _, _ = jax.jit(body.hessian_approx)(weights, ref, state, u, 0)
+        np.testing.assert_allclose(h_xx[:3, :3], [[3, 0, 1], [0, 0, 0], [1, 0, 3]], atol=2e-6)
+
+        # Only FL is in stance, moving along world x at 1 m/s.
+        ref["contact"] = jnp.array([[1., 0., 0., 0.]])
+        slip = dict(zero, foot_slip=jnp.diag(jnp.tile(jnp.array([2., 0., 4.]), 4)))
+        for controller in (world, body):
+            # The stance friction barrier also contributes at zero force.
+            baseline = controller.cost(zero, ref, state, u, 0)
+            np.testing.assert_allclose(controller.cost(slip, ref, state, u, 0) - baseline, 1., atol=2e-6)
 
     def test_real_batched_solver_weight_effect_and_masked_reset(self):
         # Exercise the actual centroidal solve and Torch/JAX exchange on CPU as
@@ -289,6 +343,7 @@ class WeightMpcTest(unittest.TestCase):
         self.assertGreater(joint_vel_ref.abs().max().item(), 1e-4)
         torch.testing.assert_close(joint_pos_ref, measured[0][:, 7:] + cfg.dt * joint_vel_ref)
         self.assertTrue(np.asarray(bridge.data.solver_valid).all())
+        torch.testing.assert_close(bridge.solver_valid, torch.ones(2, device=device, dtype=torch.bool))
         X, Y = bridge.trajectories
         self.assertEqual(X.shape, (2, config.N + 1, 25))
         self.assertEqual(Y.shape, (2, config.N, 42))
@@ -296,8 +351,6 @@ class WeightMpcTest(unittest.TestCase):
         torch.testing.assert_close(X[:, 1, 7:19], joint_pos_ref)
         torch.testing.assert_close(Y[:, 0, 6:18], joint_vel_ref)
         np.testing.assert_allclose(np.asarray(bridge.data.X0[:, 0]), X[:, bridge.mpc.shift].cpu().numpy())
-        for key, _ in FIXED_LAYOUT:
-            np.testing.assert_array_equal(bridge.data.W[key], jnp.stack([bridge.nominal[key]] * 2))
         self.assertGreater((tau[0] - tau[1]).abs().max().item(), 1e-4)
         nominal_vel = float(bridge.nominal["vel"][0, 0])
         np.testing.assert_allclose(np.array(bridge.data.W["vel"][:, 0, 0]), [nominal_vel, 4 * nominal_vel])
@@ -311,8 +364,17 @@ class WeightMpcTest(unittest.TestCase):
         first = bridge.solve(measured, commands, scales, reset_mask)
         second = bridge.solve(measured, commands, scales, reset_mask)
         torch.testing.assert_close(first, second)
-        for key, _ in FIXED_LAYOUT:
-            np.testing.assert_array_equal(bridge.data.W[key], jnp.stack([bridge.nominal[key]] * 2))
+
+        # Force a non-finite main solve in just one row. The finite support
+        # fallback must not hide which sampled weights failed from the reward.
+        bad = scales.clone()
+        bad[1, 6] = float("nan")
+        fallback = bridge.solve(measured, commands, bad, reset_mask)
+        self.assertEqual(bridge.solver_valid.tolist(), [True, False])
+        self.assertTrue(torch.isfinite(fallback).all())
+        torch.testing.assert_close(fallback[0], first[0])
+        bridge.solve(measured, commands, scales, torch.zeros_like(reset_mask))
+        self.assertTrue(bridge.solver_valid.all())
 
         # A shared linearization point gives a fourfold penalty for twice the
         # change, while the control still comes from the updated weights.
@@ -342,7 +404,7 @@ class WeightMpcTest(unittest.TestCase):
             _, (_, penalty) = bridge.mpc.run(data, bridge.mpc.initial_state, command, weight_update=weight_update)
         self.assertEqual(float(penalty), 0.0)
 
-        # All 48 learned state/input channels affect the actual objective.
+        # All 72 learned state/input channels affect the actual objective.
         state = bridge.mpc.solver_state(bridge.mpc.initial_state)
         control = jnp.linspace(0.1, 1.0, 24)
         reference = {"p": jnp.ones((3, 3)), "quat": jnp.tile(jnp.array([0.5, 0.5, 0.5, 0.5]), (3, 1)),
@@ -360,25 +422,14 @@ class WeightMpcTest(unittest.TestCase):
                                   reference, state, control, 0)
         np.testing.assert_allclose(updated, original)
 
-        # With only soft residuals excited (foot error + forces at swing feet),
-        # neither their value nor force curvature may depend on the policy.
-        fixed_reference = {"p": jnp.tile(state[:3], (3, 1)), "quat": jnp.tile(state[3:7], (3, 1)),
-                           "q": jnp.tile(state[7:19], (3, 1)), "dp": jnp.zeros((3, 3)),
-                           "omega": jnp.zeros((3, 3)), "contact": jnp.zeros((3, 4)),
-                           "grf": jnp.zeros((3, 12)), "foot": jnp.tile(foot + .01, (3, 1))}
-        fixed_control = jnp.concatenate([jnp.zeros(12), jnp.linspace(.1, 1., 12)])
-        cost = lambda s: bridge.mpc.cost(scale_weights(bridge.nominal, s), fixed_reference,
-                                       state, fixed_control, 0)
-        scales = jnp.linspace(.1, 10., ACTION_DIM)
-        value, gradient = jax.jit(jax.value_and_grad(cost))(scales)
-        self.assertGreater(float(value), 0.)
-        np.testing.assert_allclose(value, cost(jnp.ones(ACTION_DIM)))
-        np.testing.assert_array_equal(gradient, 0.)
-        force_curvature = jax.jit(lambda s: bridge.mpc.hessian_approx(
-            scale_weights(bridge.nominal, s), fixed_reference, state, fixed_control, 0)[1][12:, 12:])
-        expected = np.asarray(bridge.nominal["inactive_grf"])
-        np.testing.assert_allclose(force_curvature(scales), expected, atol=1e-7)
-        np.testing.assert_allclose(force_curvature(jnp.ones(ACTION_DIM)), expected, atol=1e-7)
+        # Swing forces have no cost, gradient or curvature, including under RL scaling.
+        swing = dict(reference, contact=jnp.zeros((3, 4)))
+        swing_cost = jax.jit(lambda u: bridge.mpc.cost(bridge.nominal, swing, state, u, 0))
+        np.testing.assert_allclose(swing_cost(control), swing_cost(control.at[12:].set(0.)))
+        np.testing.assert_array_equal(jax.grad(swing_cost)(control)[12:], 0.)
+        _, h_uu, h_xu = jax.jit(bridge.mpc.hessian_approx)(bridge.nominal, swing, state, control, 0)
+        np.testing.assert_array_equal(h_uu[12:, :], 0.)
+        np.testing.assert_array_equal(h_xu[:, 12:], 0.)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # Go2：PPO 在线调整质心动力学 MPC 权重
 
-完整策略的原生 MuJoCo sim2sim 运行、一次性部署导出和测试结果见 [MuJoCo 部署说明](docs/mujoco_deployment.md)。训练、回放和部署统一使用 `CentroidalMPCWrapper` 与 `config_go2_cen.py`。策略用 48 个独立 scale 或 12 个共享 scale 调整状态误差和输入权重，软约束权重固定。旧 SRBD 24 维及原质心 60 维 checkpoint 不兼容，需要重新训练。
+完整策略的原生 MuJoCo sim2sim 运行、一次性部署导出和测试结果见 [MuJoCo 部署说明](docs/mujoco_deployment.md)。训练、回放和部署统一使用 `CentroidalMPCWrapper` 与 `config_go2_cen.py`。策略用 72 个独立 scale 或 15 个共享 scale 调整全部二次跟踪权重。新动作空间使用 schema 6，旧版 48/12 及更早的 checkpoint 需要重新训练。
 
 这个独立项目通过 RSL-RL 的单阶段 PPO 训练一个普通 MLP。策略每 20 ms 输出一次质心动力学代价函数的独立权重 scale，然后并行求解整批 MPC，经全身力矩接口和电机模型驱动 Isaac Lab / PhysX 中的 Go2。训练和推理都包含 MPC；PPO 不需要穿过求解器反向传播。
 
@@ -10,7 +10,7 @@
 flowchart LR
   S[PhysX 状态与高度图] --> O[观测 / 可选历史堆叠]
   O --> P[MLP policy]
-  P --> W[48 个独立正值 scale]
+  P --> W[72 个独立或 15 个共享 scale]
   W --> M[每环境 W = W_nominal × scale]
   S --> M
   M --> J[JAX jit + vmap 并行质心动力学 MPC]
@@ -126,7 +126,11 @@ bash projects/mpc_rl/scripts/python.sh projects/mpc_rl/scripts/train.py \
 
 `--push` 在任意地形上开启随机推扰及其课程，随机间隔 10–15 秒给基座水平速度加一个扰动。每轴扰动上限随控制步数线性增加，25,000 步时达到 `DEFAULT_PUSH_VELOCITY_LIMIT`（默认 0.5 m/s）。地形选择和推扰开关会保存到 `contract.json`，续训和回放默认读取这些值，可分别通过地形参数及 `--push` 或 `--no-push` 覆盖。
 
-`--action-rate linear` 对相邻两步的 MPC 权重 scale 做差、平方并求和。`--action-rate log` 先对两步的 scale 分别取自然对数，再做差、平方并求和。两种模式都在 12 组或 48 个 scale 上求和。
+**MPC 求解失败保护**按环境独立生效。输入有限且当前权重求出的 `X/U/V` 含 NaN 或 Inf 时，控制器使用支撑力回退方案，并对本步动作计一次 `mpc_failure` 惩罚。这个判断使用回退前的 `solver_valid`，不检查收敛性。默认 `--mpc-failure-weight -10`，乘控制周期 0.02 秒后每次扣 0.2。设为 0 可关闭扣分，保护仍然生效。续训和回放沿用 `contract.json` 中的值，可通过命令行覆盖。缺少该字段时使用默认值。
+
+连续 3 次主求解失败时只重置对应环境，成功一次即清零连续计数。输入或最终控制出现非有限值时，该环境本步使用零力矩并提前结束回合。仅上一组权重求解或灵敏度计算出现非有限值时，保留当前控制，把该环境的 SCTR 系列变化率损失设为 1（乘奖励权重之前），并从 `sctr-reg` 的归一化范数中排除该行。此情况不计入主求解失败。
+
+`--action-rate linear` 对相邻两步的 MPC 权重 scale 做差、平方并求和。`--action-rate log` 先对两步的 scale 分别取自然对数，再做差、平方并求和。两种模式都在 15 组或 72 个 scale 上求和。
 
 `--action-rate sctr` 固定当前 MPC 的测量状态、参考轨迹和 warm start，在上一时刻的 scale 处仅对 SQP 的输入轨迹 `U`（关节速度和足端力）求方向导数 `D Δs`。在旧权重对应的状态轨迹处，把 MPC 的跟踪权重通过残差对输入的雅可比映射到输入空间，得到 `Wᵤ`，并在全部 `N` 个输入步上计算二次型 `Δsᵀ Dᵀ Wᵤ D Δs`。摩擦屏障仍参与 SQP 求解，二次型使用 MPC 的跟踪权重矩阵。
 
@@ -193,11 +197,11 @@ bash projects/mpc_rl/scripts/python.sh projects/mpc_rl/scripts/play.py \
 
 策略每帧依次读取机身坐标系线速度 3、角速度 3、投影重力 3、速度命令 3、相对默认关节角 12、关节速度 12、上次原始动作、机体位姿 7、足端接触 4。位姿是减去环境原点的位置和 `wxyz` 四元数。关节观测沿用官方 USD 的 DOF 顺序，`env.yaml` 与固定版本的 Lab 定义部署预处理。
 
-带高度图的旧 checkpoint 继续使用保存的观测配置。默认 yaw 对齐的网格覆盖 1.6×1.0 米，间隔 0.1 米，端点包含在内，因此是 17×11。高度观测沿用参考任务的 `height_scan` 偏移、噪声与 `[-1, 1]` 截断。
+默认 yaw 对齐的网格覆盖 1.6×1.0 米，间隔 0.1 米，端点包含在内，因此是 17×11。高度观测沿用参考任务的 `height_scan` 偏移、噪声与 `[-1, 1]` 截断。
 
-策略观测维数为 `H × (47 + actor 输出维数)`。默认单帧 95 维，12 组 SOLP 单帧 58 维。带高度图的旧 checkpoint 使用 `H × (43 + actor 输出维数 + Nx×Ny)`。历史按每个 term 由旧到新展开，再拼接各 term。每个环境重置时清空自己的历史，用新 episode 的首帧填充。包装器读取缓存，重复调用 `get_observations()` 不会额外推进历史。
+策略观测维数为 `H × (47 + actor 输出维数)`。默认单帧 119 维，15 组 SOLP 单帧 61 维。历史按每个 term 由旧到新展开，再拼接各 term。每个环境重置时清空自己的历史，用新 episode 的首帧填充。包装器读取缓存，重复调用 `get_observations()` 不会额外推进历史。
 
-默认 `--weight-size 48` 为每个可调对角权重分配一个 scale，顺序如下。
+默认 `--weight-size 72` 为每个可调对角权重分配一个 scale，顺序如下。
 
 | 索引 | 质心动力学 MPC 权重 |
 | --- | --- |
@@ -207,29 +211,34 @@ bash projects/mpc_rl/scripts/python.sh projects/mpc_rl/scripts/play.py \
 | 9–11 | `omega.x/y/z` |
 | 12–23 | `grf`：FL、FR、RL、RR，每只足 x/y/z |
 | 24–35 | `q`：FL、FR、RL、RR，每条腿 hip/thigh/calf |
-| 36–47 | `dq`：同上，关节速度代价 |
+| 36–47 | `dq` 关节速度，顺序同上 |
+| 48–59 | `foot_tracking` 足端位置跟踪，每只足 x/y/z |
+| 60–71 | `foot_slip` 支撑足防滑，每只足 x/y/z |
 
-`--weight-size 12` 按下表分组。同组对角权重各自乘以同一个 scale，保留原有基准权重的比例。
+`--weight-size 15` 按下表分组。同组对角权重各自乘以同一个 scale，保留原有基准权重的比例。
 
 | 索引 | 共享 scale |
 | --- | --- |
 | 0–3 | 基座 xy 位置、z 位置、xy 姿态、z 姿态 |
-| 4–5 | 四条腿的 hip/thigh 关节位置、四条腿的 calf 关节位置 |
-| 6–9 | 线动量 xy、线动量 z、角动量 xy、角动量 z |
-| 10–11 | 所有关节速度、所有足端力分量 |
+| 4–7 | 线动量 xy、线动量 z、角动量 xy、角动量 z |
+| 8–10 | 所有足端力分量、所有关节位置、所有关节速度 |
+| 11–12 | 四足位置跟踪 xy、z |
+| 13–14 | 四足防滑 xy、z |
 
-`--scale-max` 设置上界 γ，须大于 1，默认为 5。下界自动取 1/γ。`--weight-param` 设置 actor 输出 `a` 映射到 scale `s` 的方法。
+`--scale-max` 设置上界 γ，须大于 1，默认为 1000。下界自动取 1/γ。`--weight-param` 设置 actor 输出 `a` 映射到 scale `s` 的方法。
 
 | 选项 | 映射 |
 | --- | --- |
 | `linear` | 将 `tanh(a)` 从 [−1, 1] 线性映射到 [1/γ, γ]。零动作对应区间中点。 |
 | `piecewise-log`（默认） | 现有分段指数映射。令 `y = tanh(a)`，正半轴取 `γ**y`，负半轴取 `(1/γ)**(-y)`。 |
 | `blp` | `s = exp(log(γ) * tanh(a))`。新训练使用互为倒数的上下界时与 `piecewise-log` 等价。 |
-| `solp` | 用 Helmert 正交基计算 `v = B @ a`，再取 `s = exp(v / max(1, norm(v, inf) / log(γ)))`。12 或 48 个 scale 分别需要 11 或 47 维 actor 输出。 |
+| `solp` | 用 Helmert 正交基计算 `v = B @ a`，再取 `s = exp(v / max(1, norm(v, inf) / log(γ)))`。15 或 72 个 scale 分别需要 14 或 71 维 actor 输出。 |
 
-选择 `--weight-size 12 --weight-param solp --scale-max 5` 即可训练 12 组 SOLP 权重。续训和部署从 checkpoint 恢复映射、维数和范围。已有 48 维 checkpoint 使用训练时保存的上下界。
+选择 `--weight-size 15 --weight-param solp --scale-max 5` 即可训练 15 组 SOLP 权重。续训和部署从 checkpoint 恢复映射、维数和范围。
 
-策略仅缩放上述七组状态误差和输入代价，共 48 个对角元素。`contact` 的足端位置/支撑足无滑移惩罚、`inactive_grf` 的非接触足力惩罚，以及摩擦屏障参数始终固定。原来与 `grf` 共用的非接触足力惩罚已拆成独立的 `inactive_grf`，因此调整力跟踪权重不会改变软约束。`tau` 未用于该目标函数。非对角元素固定为零，乘法缩放保持零基准为零。训练前可调整本项目的权重 YAML（包含可训练基准和固定软约束基准）：
+在 `mpx/config/config_go2_cen.py` 中设置 `foot_tracking_frame`。默认 `"world"` 使用世界系足端位置差。`"body"` 用每个预测时刻的机身旋转矩阵计算 `R_WB.T @ (p_foot - p_ref)`，保留原规划轨迹。若某只脚的三个方向权重相同，两种坐标系的该脚位置代价值相同。支撑足防滑始终惩罚世界系速度。续训、回放和部署会检查当前坐标系是否与 `contract.json` 一致。
+
+`foot_tracking` 和 `foot_slip` 可独立缩放。默认 `--initial-weight ones` 下这两项基准均为每足 `[10, 10, 10]`，`nominal` 下均为 `[10000, 10000, 100000]`。摆动足的力不计入代价，摩擦屏障参数保持固定。乘法缩放保持零基准为零，例如 `W_NOMINAL` 的 `pos.xy`。若希望这些通道生效，可在训练前通过 YAML 指定正基准。
 
 ```bash
 bash projects/mpc_rl/scripts/python.sh projects/mpc_rl/scripts/train.py \
@@ -255,7 +264,7 @@ MPC 的轨迹、dual state、步态计时和 liftoff 状态按 reset mask 独立
 
 ## 本机验证
 
-数值回归覆盖 48 维动作映射、可训练及固定权重、checkpoint 契约、真实批量求解和独立重置；还检查仅激发软约束残差时，代价对所有策略 scale 的导数为零，非接触足力的 Gauss–Newton 曲率保持不变。以下原质心 60 维和 SRBD 版本的验证记录不代表当前 48 维策略的 GPU 训练结果。
+数值回归覆盖 72 维和 15 组映射、两种足端跟踪坐标系、摆动足力屏蔽、checkpoint 校验、真实批量求解和独立重置。以下历史记录不代表当前策略的 GPU 训练结果。
 
 以下为迁移前 SRBD 版本于 2026-11-17 在 RTX 4060 Ti 16GB 上完成的历史 GPU 验证，不代表当前质心动力学版本的训练结果；`artifacts/mpc_rl/` 内旧 checkpoint 不可加载到当前版本：
 

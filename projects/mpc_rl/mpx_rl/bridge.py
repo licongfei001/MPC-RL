@@ -10,7 +10,7 @@ from pathlib import Path
 
 from mpx.config import config_go2_cen as config_go2
 from mpx.utils.mpc_wrapper_cen import CentroidalMPCWrapper
-from .weights import WEIGHT_LAYOUT, nominal_matrices, scale_weights, validate_nominal_diagonals
+from .weights import LAYOUT, nominal_matrices, scale_weights, validate_nominal_diagonals
 
 
 class BatchedWeightMPC:
@@ -23,12 +23,13 @@ class BatchedWeightMPC:
         self.nominal = nominal_matrices(config_go2.W)
         if nominal_diagonals is not None:
             validate_nominal_diagonals(nominal_diagonals)
-            self.nominal = {key: jnp.diag(jnp.asarray(nominal_diagonals[key], dtype=jnp.float32)) for key, _ in WEIGHT_LAYOUT}
+            self.nominal = {key: jnp.diag(jnp.asarray(nominal_diagonals[key], dtype=jnp.float32)) for key, _ in LAYOUT}
         initial = self.mpc.make_data().replace(W=self.nominal)
         self.data = jax.vmap(lambda _: initial)(jnp.arange(num_envs))
         self.reset_count = torch.zeros(num_envs, dtype=torch.long, device=device)
         self.solve_calls = 0
         self.last_solve_ms = 0.0
+        self.solver_valid = torch.ones(num_envs, dtype=torch.bool, device=device)
         self.scale_sensitivity_cost = None
         self.return_trajectories = return_trajectories
         self.trajectory_shapes = (initial.X0.shape, (config_go2.N, self.mpc.output_dim))
@@ -79,7 +80,9 @@ class BatchedWeightMPC:
         if self.return_trajectories:
             control, trajectories = control
         output = control if return_joint_targets else control[0]
-        jax.block_until_ready((output, trajectories, cost))
+        jax.block_until_ready((output, trajectories, cost, self.data.solver_valid))
+        # The controller may already have substituted a finite support plan.
+        self.solver_valid = torch.utils.dlpack.from_dlpack(self.data.solver_valid)
         if self.return_trajectories:
             # Convert only the optional, unshifted outputs. Warm starts stay in JAX.
             self.trajectories = jax.tree_util.tree_map(torch.utils.dlpack.from_dlpack, trajectories)

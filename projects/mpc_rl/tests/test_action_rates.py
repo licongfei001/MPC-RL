@@ -15,7 +15,7 @@ class ActionRateTest(unittest.TestCase):
         self.term = SimpleNamespace(
             cfg=SimpleNamespace(nominal_only=False),
             bridge=SimpleNamespace(scale_sensitivity_cost=self.h),
-            processed_actions=torch.ones(len(self.h), 12),
+            processed_actions=torch.ones(len(self.h), 15),
         )
         self.env = SimpleNamespace(action_manager=SimpleNamespace(get_term=lambda name: self.term))
 
@@ -56,3 +56,13 @@ class ActionRateTest(unittest.TestCase):
         for mode, func in SCTR_RATES.items():
             with self.subTest(mode=mode):
                 torch.testing.assert_close(func(self.env), torch.zeros_like(self.h))
+
+    def test_bad_sensitivity_cannot_change_other_environments(self):
+        for mode, func in SCTR_RATES.items():
+            with self.subTest(mode=mode):
+                self.term.bridge.scale_sensitivity_cost = torch.tensor([0.0, 0.5, 2.0])
+                expected = func(self.env)
+                self.term.bridge.scale_sensitivity_cost = torch.tensor([0.0, float("nan"), 0.5, float("inf"), 2.0])
+                cost = func(self.env)
+                torch.testing.assert_close(cost[::2], expected)
+                torch.testing.assert_close(cost[1::2], torch.ones(2))

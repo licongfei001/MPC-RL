@@ -2,13 +2,13 @@
 
 入口为 `scripts/mujoco.sh` / `scripts/deploy_mujoco.py`。完整链路为：
 
-`MuJoCo 状态 → 训练观测与历史 → MLP → 12 或 48 个权重 scale → 质心动力学 MPC → 全身力矩 → DC 电机 → MuJoCo`。
+`MuJoCo 状态 → 训练观测与历史 → MLP → 15 或 72 个权重 scale → 质心动力学 MPC → 全身力矩 → DC 电机 → MuJoCo`。
 
 策略和 MPC 每 20 ms 更新，MuJoCo 每 2 ms 推进一次。部署使用原生 MuJoCo CPU 物理，不使用 MJX 做环境仿真；MPC 仍使用项目现有的 JAX `jit(vmap)` 接口。支持策略/MPC 运行于 CPU 或 `cuda:0`。
 
 ## 运行质心动力学训练得到的 checkpoint
 
-以下命令都在仓库根目录运行，路径指向质心动力学 checkpoint。部署会从同目录的 `contract.json` 恢复 `weight_size`、`weight_param` 和 `scale_max`，支持 `linear`、`piecewise-log`、`blp` 和 `solp`。SOLP 的 actor 输出维数为 11 或 47。旧 SRBD 24 维和原质心 60 维 checkpoint 需要重新训练。
+以下命令都在仓库根目录运行，路径指向质心动力学 checkpoint。部署会从同目录的 `contract.json` 恢复 `weight_size`、`weight_param` 和 `scale_max`，支持 `linear`、`piecewise-log`、`blp` 和 `solp`。SOLP 的 actor 输出维数为 14 或 71。部署时请保持 `config_go2_cen.py` 的 `foot_tracking_frame` 与训练一致。旧 48/12 维及更早的 checkpoint 需要重新训练。
 
 默认运行 checkpoint 的策略，用策略输出的 scale 调整 `contract.json` 保存的训练基准权重。`--nominal` 固定使用 `mpx/config/config_go2_cen.py` 的 `W_NOMINAL`，`--initial-weight` 固定使用 `contract.json` 保存的训练基准权重（含训练时通过 YAML 指定的权重）。两个选项互斥，均跳过策略推理并将全部 scale 固定为 1。
 
@@ -104,7 +104,7 @@ bash projects/mpc_rl/scripts/mujoco.sh --headless --plot-scales \
   --duration 30 --realtime --plot-window 5
 ```
 
-48 个可训练通道分为 16 个面板：位置、姿态、线速度、角速度，以及各腿的足端力、关节位置和关节速度。固定的接触、非接触足力和摩擦软约束不属于策略动作。窗口可垂直滚动；每个面板显示三条曲线和最新数值（空间量为 x/y/z，关节量为 hip/thigh/calf），可以用复选框单独隐藏通道。
+72 个可训练通道分为 24 个面板，分别显示位置、姿态、线动量、角动量及各腿的足端力、关节位置、关节速度、足端位置跟踪和防滑权重。窗口可垂直滚动；每个面板显示三条曲线和最新数值（空间量为 x/y/z，关节量为 hip/thigh/calf），可以用复选框单独隐藏通道。
 
 - **Scale / Actual weight**：切换策略的 scale 与实际 `W_nominal × scale`。虚线表示 nominal 基线（scale=1 或未缩放权重）。
 - **Auto Y**：按可见曲线自动调整纵轴；取消后使用 checkpoint 的 scale 范围或对应实际权重范围。

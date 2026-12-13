@@ -80,22 +80,22 @@ class MujocoDeploymentTest(unittest.TestCase):
                         torch.testing.assert_close(prediction, actor(torch.from_numpy(observation)[None]))
                         self.assertEqual(weights(prediction).shape, (1, size))
 
-                        if size == 12 and method == "solp":
-                            with self.assertRaisesRegex(ValueError, r"actor outputs 11 .* specifies 48"):
-                                CheckpointPolicy(checkpoint, spec["observation_dim"], "cpu", num_actions=48)
+                        if size == 15 and method == "solp":
+                            with self.assertRaisesRegex(ValueError, r"actor outputs 14 .* specifies 72"):
+                                CheckpointPolicy(checkpoint, spec["observation_dim"], "cpu", num_actions=72)
                             with self.assertRaisesRegex(ValueError, r"actor takes .* observations"):
                                 CheckpointPolicy(checkpoint, spec["observation_dim"] + 1, "cpu")
 
     def test_deployment_rejects_mismatched_weights_and_accepts_legacy_export(self):
-        weights = WeightParameterization(48, "blp", 7)
+        weights = WeightParameterization(72, "blp", 7)
         spec = dict(fixture(history=3), schema=1)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "deployment.json"
             path.write_text(json.dumps(spec))
             self.assertEqual(load_deployment_spec(path.parent, weights), spec)
-            with self.assertRaisesRegex(ValueError, "11 values per frame"):
-                load_deployment_spec(path.parent, WeightParameterization(12, "solp", 7))
-            spec["weight_config"] = WeightParameterization(48, "linear", 7).metadata()
+            with self.assertRaisesRegex(ValueError, "14 values per frame"):
+                load_deployment_spec(path.parent, WeightParameterization(15, "solp", 7))
+            spec["weight_config"] = WeightParameterization(72, "linear", 7).metadata()
             path.write_text(json.dumps(spec))
             with self.assertRaisesRegex(ValueError, r"differ from contract\.json"):
                 load_deployment_spec(path.parent, weights)

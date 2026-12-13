@@ -9,13 +9,14 @@ from pathlib import Path
 from .action_rates import ACTION_RATE_FUNCS
 from .box_terrain import validate_boxes_angle
 from .weights import (
-    ACTION_DIM, ACTION_NAMES, DEFAULT_SCALE_MAX, DEFAULT_WEIGHT_PARAM, WEIGHT_PARAMS,
+    ACTION_DIM, DEFAULT_SCALE_MAX, DEFAULT_WEIGHT_PARAM, WEIGHT_PARAMS,
     WEIGHT_SIZES, WeightParameterization, config_weight_diagonals, validate_nominal_diagonals,
 )
 
 CRITIC_FUSIONS = ("concat", "split-mlp", "temporal")
 ACTION_RATES = tuple(ACTION_RATE_FUNCS)
 DEFAULT_ACTION_RATE_WEIGHT = -0.01
+DEFAULT_MPC_FAILURE_WEIGHT = -10.0
 DEFAULT_TERRAIN_CURRICULUM_SPEED = 1.0
 DEFAULT_PUSH_VELOCITY_LIMIT = 0.5
 OPTIONAL_TERRAINS = (
@@ -50,12 +51,20 @@ def action_rate_options(args):
     return mode, weight
 
 
+def mpc_failure_weight(args):
+    weight = getattr(args, "mpc_failure_weight", None)
+    if weight is None:
+        return DEFAULT_MPC_FAILURE_WEIGHT
+    if not math.isfinite(weight) or weight > 0:
+        raise ValueError("--mpc-failure-weight must be finite and non-positive")
+    return weight
+
+
 def weight_options(args):
     return WeightParameterization(
         ACTION_DIM if args.weight_size is None else args.weight_size,
         DEFAULT_WEIGHT_PARAM if args.weight_param is None else args.weight_param,
         DEFAULT_SCALE_MAX if args.scale_max is None else args.scale_max,
-        legacy_scale_min=getattr(args, "legacy_scale_min", None),
     )
 
 
@@ -91,14 +100,16 @@ def add_project_args(parser):
     parser.add_argument("--history", type=int, default=1, help="Frames per observation term; 1 disables history")
     parser.add_argument("--height-size", type=float, nargs=2, default=(1.6, 1.0), metavar=("X", "Y"))
     parser.add_argument("--height-resolution", type=float, default=0.1)
+    parser.add_argument("--mpc-failure-weight", type=float,
+                        help=f"Penalty for an invalid MPC plan (default: {DEFAULT_MPC_FAILURE_WEIGHT:g}, 0 disables)")
     parser.add_argument("--scale-max", type=float,
                         help=f"Upper scale bound gamma; lower bound is 1/gamma (default: {DEFAULT_SCALE_MAX:g})")
     parser.add_argument("--weight-size", type=int, choices=WEIGHT_SIZES,
-                        help="Number of scale outputs, one per diagonal (48, default) or weight group (12)")
+                        help="Number of scale outputs, one per diagonal (72, default) or weight group (15)")
     parser.add_argument("--weight-param", choices=WEIGHT_PARAMS,
                         help=f"Map actor outputs to MPC scales (default: {DEFAULT_WEIGHT_PARAM})")
     parser.add_argument("--nominal-weights", type=Path,
-                        help="YAML diagonals: learned pos/rot/vel/omega/grf/q/dq; fixed contact/inactive_grf")
+                        help="YAML diagonals for pos/rot/vel/omega/grf/q/dq/foot_tracking/foot_slip")
     parser.add_argument("--terrain", choices=("rough", "plane"),
                         help="Include all rough terrains or start with plane only (default: plane)")
     for name in OPTIONAL_TERRAINS:
@@ -133,6 +144,7 @@ def build_cfg(args):
     cfg = Go2MPCEnvCfg(legacy_observations=getattr(args, "legacy_observations", False),
                       critic_mpc_trajectories=trajectories)
     action_rate, action_rate_weight = action_rate_options(args)
+    cfg.rewards.mpc_failure.weight = mpc_failure_weight(args)
     if action_rate is not None:
         cfg.configure_action_rate(action_rate, action_rate_weight)
     agent = Go2MPCPPORunnerCfg()
@@ -155,7 +167,6 @@ def build_cfg(args):
     action.weight_size = weights.weight_size
     action.weight_param = weights.weight_param
     action.scale_max = weights.scale_max
-    action.legacy_scale_min = weights.legacy_scale_min
     action.nominal_diagonals = nominal_diagonals(args)
     if args.robot_usd:
         cfg.scene.robot.spawn.usd_path = str(Path(args.robot_usd).resolve())
@@ -217,6 +228,7 @@ def controller_contract():
                                                "step_freq", "step_height", "use_terrain_estimation",
                                                "min_torque", "max_torque")}
     result["dynamics_model"] = "cen"
+    result["foot_tracking_frame"] = cfg.foot_tracking_frame
     result["solver_mode"] = getattr(cfg, "solver_mode", "primal_dual")
     result["cen_foot_kp"] = getattr(cfg, "cen_foot_kp", 500.0)
     result["cen_foot_kd"] = getattr(cfg, "cen_foot_kd", 20.0)
@@ -230,7 +242,7 @@ def contract(args):
     terrain_types = selected_terrain_types(args)
     terrain_curriculum, terrain_curriculum_speed = terrain_curriculum_options(args)
     saved = {
-        "schema": 5, "isaac_sim": "4.2.0", "isaac_lab_tag": "v1.4.1", "rsl_rl": "2.2.4",
+        "schema": 6, "isaac_sim": "4.2.0", "isaac_lab_tag": "v1.4.1", "rsl_rl": "2.2.4",
         "legacy_observations": legacy, "history": args.history, "height_size": list(args.height_size),
         "height_resolution": args.height_resolution, **weights.metadata(),
         "action_names": list(weights.action_names), "scale_names": list(weights.scale_names),
@@ -243,6 +255,7 @@ def contract(args):
     }
     saved["critic_fusion"], saved["critic_mpc_trajectories"] = critic_options(args)
     saved["action_rate"], saved["action_rate_weight"] = action_rate_options(args)
+    saved["mpc_failure_weight"] = mpc_failure_weight(args)
     return saved
 
 
@@ -251,31 +264,27 @@ def restore_contract(args):
     if not path.exists():
         raise FileNotFoundError(f"Checkpoint observation/action contract missing: {path}")
     saved = json.loads(path.read_text())
-    schema = saved.get("schema")
-    if schema == 5:
-        weights = WeightParameterization(saved["weight_size"], saved["weight_param"], saved["scale_max"],
-                                         legacy_scale_min=saved.get("legacy_scale_min"))
-        if saved["action_names"] != list(weights.action_names) or saved["scale_names"] != list(weights.scale_names):
-            raise ValueError("Checkpoint actor/scale names differ from its weight parameterization")
-        if saved.get("num_actions", weights.action_dim) != weights.action_dim:
-            raise ValueError(f"{path} expects {saved['num_actions']} actor outputs, but its "
-                             f"{weights.weight_param} mapping requires {weights.action_dim}")
-        legacy = saved["legacy_observations"]
-    elif schema in (3, 4) and saved["action_names"] == list(ACTION_NAMES):
-        weights = WeightParameterization(scale_max=saved["scale_max"], legacy_scale_min=saved["scale_min"])
-        legacy = schema == 3
-    else:
-        raise ValueError("Unsupported checkpoint action contract; older 24/60-action checkpoints need retraining")
-    if saved.get("controller") != controller_contract():
-        raise ValueError("MPX model/controller differs from the checkpoint contract; restore its configuration first")
-    args.legacy_observations = legacy
+    if saved.get("schema") != 6:
+        raise ValueError("Expected a 72/15-scale checkpoint (schema 6). Older policies require retraining.")
+    weights = WeightParameterization(saved["weight_size"], saved["weight_param"], saved["scale_max"])
+    if saved["action_names"] != list(weights.action_names) or saved["scale_names"] != list(weights.scale_names):
+        raise ValueError("Checkpoint actor/scale names differ from its weight parameterization")
+    if saved.get("num_actions") != weights.action_dim:
+        raise ValueError(f"{path} expects {saved.get('num_actions')} actor outputs, but its "
+                         f"{weights.weight_param} mapping requires {weights.action_dim}")
+    controller = controller_contract()
+    if saved.get("controller") != controller:
+        previous = saved.get("controller") or {}
+        changed = [key for key in controller if previous.get(key) != controller[key]]
+        raise ValueError(f"MPX model/controller differs from the checkpoint contract ({', '.join(changed)}). "
+                         "Restore its configuration first.")
+    args.legacy_observations = saved["legacy_observations"]
     for key in ("weight_size", "weight_param", "scale_max"):
         value = getattr(weights, key)
         override = getattr(args, key, None)
         if override is not None and override != value:
             raise ValueError(f"{key}={override!r} differs from the checkpoint contract ({value!r})")
         setattr(args, key, value)
-    args.legacy_scale_min = weights.legacy_scale_min
     for key, legacy_default in (("critic_fusion", "concat"), ("critic_mpc_trajectories", False)):
         value = legacy_default if args.legacy_observations else saved[key]
         override = getattr(args, key, None)
@@ -289,6 +298,9 @@ def restore_contract(args):
     if args.action_rate == saved_action_rate and getattr(args, "action_rate_weight", None) is None:
         args.action_rate_weight = saved.get("action_rate_weight")
     action_rate_options(args)
+    if getattr(args, "mpc_failure_weight", None) is None:
+        args.mpc_failure_weight = saved.get("mpc_failure_weight", DEFAULT_MPC_FAILURE_WEIGHT)
+    mpc_failure_weight(args)
     validate_nominal_diagonals(saved["nominal_diagonals"])
     args.saved_nominal_diagonals = saved["nominal_diagonals"]
     if getattr(args, "terrain", None) is None and getattr(args, "terrain_types", None) is None:

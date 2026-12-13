@@ -52,13 +52,18 @@ class CentroidalMPCWrapper(BaseMPCWrapper):
             models.quadruped_centroidal_dynamics,
             self.model, self.mjx_model, self.contact_id, config.n_joints, config.dt,
         )
+        self.foot_tracking_frame = getattr(config, "foot_tracking_frame", "world")
+        if self.foot_tracking_frame not in ("world", "body"):
+            raise ValueError("foot_tracking_frame must be 'world' or 'body'")
         self.cost = partial(
             objectives.quadruped_centroidal_obj,
             self.model, self.mjx_model, self.contact_id, config.n_joints, config.N,
+            foot_tracking_frame=self.foot_tracking_frame,
         )
         self.hessian_approx = partial(
             objectives.quadruped_centroidal_hessian_gn,
             self.model, self.mjx_model, self.contact_id, config.n_joints, config.N,
+            foot_tracking_frame=self.foot_tracking_frame,
         )
         # self.hessian_approx = None
         self.solver_mode, solve = build_solver_step(
@@ -180,6 +185,7 @@ class CentroidalMPCWrapper(BaseMPCWrapper):
             sensitivity_cost = objectives.quadruped_centroidal_input_quadratic(
                 self.model, self.mjx_model, self.contact_id, self.config.n_joints, self.config.N,
                 previous_weights, reference, prev_X, prev_U, dU,
+                foot_tracking_frame=self.foot_tracking_frame,
             )
             prev_valid = jnp.all(jnp.isfinite(prev_X)) & jnp.all(jnp.isfinite(prev_U)) & jnp.all(jnp.isfinite(prev_V))
             sensitivity_cost = jnp.where(prev_valid, sensitivity_cost, jnp.nan)

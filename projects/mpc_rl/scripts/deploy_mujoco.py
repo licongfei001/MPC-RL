@@ -411,6 +411,7 @@ def main(args):
     report = {"simulator": "native_mujoco", "mujoco_version": mujoco.__version__, "device": args.device,
               "mode": mode, "checkpoint": str(checkpoint),
               "observation_dim": spec["observation_dim"], **weights.metadata(), "scale_min": weights.scale_min,
+              "foot_tracking_frame": bridge.mpc.foot_tracking_frame,
               "action_names": weights.action_names, "scale_names": weights.scale_names,
               "policy_joint_names": spec["policy_joint_names"], "motor_joint_names": spec["motor"]["joint_names"],
               "motor_armature": motor["armature"], "motor_armature_source": armature_source,

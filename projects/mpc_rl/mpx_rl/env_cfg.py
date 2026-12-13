@@ -7,7 +7,7 @@ import omni.physics.tensors.impl.api as physx
 from pxr import Usd, UsdPhysics
 from omni.isaac.lab.managers import ManagerTermBase, ObservationTermCfg as ObsTerm, SceneEntityCfg
 from omni.isaac.lab.utils import configclass
-from omni.isaac.lab.managers import RewardTermCfg as RewTerm
+from omni.isaac.lab.managers import RewardTermCfg as RewTerm, TerminationTermCfg
 from omni.isaac.lab.utils.math import quat_apply
 from omni.isaac.lab.utils.noise import NoiseCfg, UniformNoiseCfg, uniform_noise
 from omni.isaac.lab_tasks.manager_based.locomotion.velocity.config.go2.rough_env_cfg import UnitreeGo2RoughEnvCfg
@@ -29,10 +29,11 @@ from .action_rates import (
     sctr_reg_scale_rate as sctr_reg_scale_rate,
     sctr_scale_rate as sctr_scale_rate,
 )
-from .actions import FOOT_NAMES, MPCWeightActionCfg
+from .actions import FOOT_NAMES, MPCWeightActionCfg, mpc_solve_failure, mpc_termination
 from .actuation import go2_joint_armature
 from .contact import sum_contact_patches
-from .runtime import DEFAULT_PUSH_VELOCITY_LIMIT, DEFAULT_TERRAIN_CURRICULUM_SPEED, LOW_SPEED_TERRAINS
+from .runtime import (DEFAULT_MPC_FAILURE_WEIGHT, DEFAULT_PUSH_VELOCITY_LIMIT,
+                      DEFAULT_TERRAIN_CURRICULUM_SPEED, LOW_SPEED_TERRAINS)
 from .training_terrain import BeveledBoxesTerrainCfg
 
 
@@ -225,6 +226,8 @@ class Go2MPCEnvCfg(UnitreeGo2RoughEnvCfg):
         air_time_reward.params["target_air_time"] = (1.0 - config_go2_cen.duty_factor) / config_go2_cen.step_freq
         self.rewards.feet_air_time.weight=0.25
         self.rewards.action_rate_l2.weight = 0.0
+        self.rewards.mpc_failure = RewTerm(func=mpc_solve_failure, weight=DEFAULT_MPC_FAILURE_WEIGHT)
+        self.terminations.mpc_failure = TerminationTermCfg(func=mpc_termination, params={"max_failures": 3})
         # self.rewards.undesired_contacts = RewTerm(
         #     func=undesired_contacts,
         #     weight = 0.0,

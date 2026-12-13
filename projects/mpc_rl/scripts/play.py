@@ -101,6 +101,7 @@ def main(args, app):
                   "mean_step_reward": reward_sum / completed, "episode_ends": done_count,
                   "mean_xy_tracking_error": error_sum / valid_samples if valid_samples else None,
                   "mpc_batch_solves": term.bridge.solve_calls,
+                  "foot_tracking_frame": term.bridge.mpc.foot_tracking_frame,
                   "mpc_reset_counts": term.bridge.reset_count.tolist(),
                   "weight_param": weights.weight_param, "action_names": weights.action_names,
                   "scale_names": weights.scale_names, "scale_trace": trace}
