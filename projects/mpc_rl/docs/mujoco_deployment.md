@@ -10,6 +10,8 @@
 
 以下命令都在仓库根目录运行，路径指向质心动力学 checkpoint。部署会从同目录的 `contract.json` 恢复 `weight_size`、`weight_param` 和 `scale_max`，支持 `linear`、`piecewise-log`、`blp` 和 `solp`。SOLP 的 actor 输出维数为 11 或 47。旧 SRBD 24 维和原质心 60 维 checkpoint 需要重新训练。
 
+默认运行 checkpoint 的策略，用策略输出的 scale 调整 `contract.json` 保存的训练基准权重。`--nominal` 固定使用 `mpx/config/config_go2_cen.py` 的 `W_NOMINAL`，`--initial-weight` 固定使用 `contract.json` 保存的训练基准权重（含训练时通过 YAML 指定的权重）。两个选项互斥，均跳过策略推理并将全部 scale 固定为 1。
+
 ```bash
 conda activate mpx_env
 cd /home/cfli/mpx
@@ -25,11 +27,17 @@ bash projects/mpc_rl/scripts/mujoco.sh --headless \
   --duration 10 --episodes 3 --command 0.2 0 0 \
   --output artifacts/mpc_rl/mujoco/my_policy.json
 
-# 固定 scale=1 的对照，使用相同 checkpoint 的基准权重和观测契约
+# 固定使用配置文件的 W_NOMINAL
 bash projects/mpc_rl/scripts/mujoco.sh --headless \
   --checkpoint logs/go2_centroidal_weights/run1/model_final.pt --nominal \
   --duration 10 --episodes 3 --command 0.2 0 0 \
   --output artifacts/mpc_rl/mujoco/my_nominal.json
+
+# 固定使用训练初始的基准权重
+bash projects/mpc_rl/scripts/mujoco.sh --headless \
+  --checkpoint logs/go2_centroidal_weights/run1/model_final.pt --initial-weight \
+  --duration 10 --episodes 3 --command 0.2 0 0 \
+  --output artifacts/mpc_rl/mujoco/my_initial_weight.json
 
 # 三帧历史；长度和高度图尺寸从 checkpoint 目录自动读取
 bash projects/mpc_rl/scripts/mujoco.sh --headless \
@@ -60,7 +68,7 @@ bash projects/mpc_rl/scripts/mujoco.sh --headless \
 
 `--push-test-1` 全程给定速度 `0 0 0`，`--push-test-2` 给定 `0.2 0 0`。每个 episode 共 12 秒，在仿真时间 2、4、6、8、10 秒各推一次。`--duration` 可省略，显式传入时须为 12。每次运行可选一项推扰或阶梯速度测试。
 
-`--push-force` 取值为 0 到 1，默认 1。每次 push 给基座世界坐标系的 X、Y 速度分别叠加一个均匀采样的增量，每轴范围为训练事件配置的 `±0.3 m/s` 乘以该比例。训练课程最终上限 `±0.2 m/s` 对应约 `--push-force 0.667`。`--push-force 0` 可运行同样的流程作为无扰动对照。`--seed` 固定随机序列，JSONL 在每个 push 时刻记录 `push_delta_v_xy`。
+`--push-force` 取值为 0 到 1，默认 1。每次 push 给基座世界坐标系的 X、Y 速度分别叠加一个均匀采样的增量，每轴扰动上限为 `DEFAULT_PUSH_VELOCITY_LIMIT`（默认 0.5 m/s）乘以该比例。`--push-force 1` 对应训练课程达到上限时的扰动范围。`--push-force 0` 可运行同样的流程作为无扰动对照。`--seed` 固定随机序列，JSONL 在每个 push 时刻记录 `push_delta_v_xy`。
 
 ```bash
 bash projects/mpc_rl/scripts/mujoco.sh --headless \

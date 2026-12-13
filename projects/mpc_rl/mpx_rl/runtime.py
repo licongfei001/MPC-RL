@@ -6,14 +6,15 @@ import hashlib
 import math
 from pathlib import Path
 
+from .action_rates import ACTION_RATE_FUNCS
 from .box_terrain import validate_boxes_angle
 from .weights import (
-    ACTION_DIM, ACTION_NAMES, DEFAULT_SCALE_MAX, DEFAULT_WEIGHT_PARAM, WEIGHT_LAYOUT, WEIGHT_PARAMS,
-    WEIGHT_SIZES, WeightParameterization, nominal_matrices, validate_nominal_diagonals,
+    ACTION_DIM, ACTION_NAMES, DEFAULT_SCALE_MAX, DEFAULT_WEIGHT_PARAM, WEIGHT_PARAMS,
+    WEIGHT_SIZES, WeightParameterization, config_weight_diagonals, validate_nominal_diagonals,
 )
 
 CRITIC_FUSIONS = ("concat", "split-mlp", "temporal")
-ACTION_RATES = ("linear", "log", "sctr", "sctr-reg")
+ACTION_RATES = tuple(ACTION_RATE_FUNCS)
 DEFAULT_ACTION_RATE_WEIGHT = -0.01
 DEFAULT_TERRAIN_CURRICULUM_SPEED = 1.0
 DEFAULT_PUSH_VELOCITY_LIMIT = 0.5
@@ -203,11 +204,9 @@ def nominal_diagonals(args):
         import yaml
         values = yaml.safe_load(args.nominal_weights.read_text())
     else:
-        import numpy as np
         from mpx.config import config_go2_cen as config_go2
         initial_weight = getattr(args, "initial_weight", "ones")
-        matrices = nominal_matrices(config_go2.W_NOMINAL if initial_weight == "nominal" else config_go2.W)
-        values = {key: np.diag(matrices[key]).tolist() for key, _ in WEIGHT_LAYOUT}
+        values = config_weight_diagonals(config_go2.W_NOMINAL if initial_weight == "nominal" else config_go2.W)
     validate_nominal_diagonals(values)
     return values
 

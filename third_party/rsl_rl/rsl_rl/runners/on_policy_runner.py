@@ -168,7 +168,7 @@ class OnPolicyRunner:
             )
 
         if critic_spans:
-            check_rows("critic_obs", critic_obs, start_iter, -1, 1e5, critic_spans)
+            check_rows("critic_obs", critic_obs, start_iter, -1, 1e6, critic_spans)
 
         for it in range(start_iter, tot_iter):
             start = time.time()
@@ -178,7 +178,7 @@ class OnPolicyRunner:
                     # Sample actions from policy
                     actions = self.alg.act(obs, critic_obs)
                     if critic_spans:
-                        check_rows("V", self.alg.transition.values, it, step, 1e5)
+                        check_rows("V", self.alg.transition.values, it, step, 1e6)
                     # Step environment
                     obs, rewards, dones, infos = self.env.step(actions.to(self.env.device))
 
@@ -194,8 +194,8 @@ class OnPolicyRunner:
                         critic_obs = obs
 
                     if critic_spans:
-                        check_rows("reward", rewards, it, step, 1e5)
-                        check_rows("critic_obs", critic_obs, it, step + 1, 1e5, critic_spans)
+                        check_rows("reward", rewards, it, step, 1e6)
+                        check_rows("critic_obs", critic_obs, it, step + 1, 1e6, critic_spans)
 
                     # Process env step and store in buffer
                     self.alg.process_env_step(rewards, dones, infos)
@@ -248,20 +248,26 @@ class OnPolicyRunner:
 
             # Logging info and save checkpoint
             if self.log_dir is not None:
-                if mean_value_loss > 1e4:
+                if mean_value_loss > 1e5:
                     # PPO clears the rollout cursor but leaves the observation tensors intact.
                     storage = self.alg.storage
                     rollout_critic_obs = storage.privileged_observations
                     if rollout_critic_obs is None:
                         rollout_critic_obs = storage.observations
+                    # Reduce the full rollout on-device and transfer only four scalars.
+                    rollout_critic_obs = rollout_critic_obs.detach()
+                    obs_min, obs_max = torch.aminmax(rollout_critic_obs)
+                    obs_std, obs_mean = torch.std_mean(rollout_critic_obs, unbiased=False)
                     anomaly_path = os.path.abspath(os.path.join(self.log_dir, "value_loss_anomalies.txt"))
                     with open(anomaly_path, "a", encoding="utf-8") as file:
-                        file.write(f"iter={it} value_loss={mean_value_loss}\n")
-                        for rollout_step, step_critic_obs in enumerate(rollout_critic_obs.detach().cpu()):
-                            file.write(f"rollout_step={rollout_step} critic_obs={step_critic_obs.tolist()}\n")
+                        file.write(
+                            f"iter={it} value_loss={mean_value_loss} "
+                            f"critic_obs_min={obs_min.item():.6g} critic_obs_max={obs_max.item():.6g} "
+                            f"critic_obs_mean={obs_mean.item():.6g} critic_obs_std={obs_std.item():.6g}\n"
+                        )
                     print(
                         f"[RSL-RL] Iteration {it}: Value function loss {mean_value_loss} exceeded 1e4. "
-                        f"Wrote critic observations to {anomaly_path}",
+                        f"Wrote critic observation statistics to {anomaly_path}",
                         flush=True,
                     )
                 # Log information

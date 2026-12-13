@@ -27,7 +27,10 @@ def parser():
     cli.add_argument("--checkpoint", type=Path, required=True)
     cli.add_argument("--headless", action="store_true")
     cli.add_argument("--device", choices=("cpu", "cuda:0"), default="cpu", help="Policy and MPC device; physics is native CPU MuJoCo")
-    cli.add_argument("--nominal", action="store_true", help="Use unit cost scales as an MPC baseline")
+    weight_group = cli.add_mutually_exclusive_group()
+    weight_group.add_argument("--nominal", action="store_true", help="Use fixed MPC weights from config_go2_cen.W_NOMINAL")
+    weight_group.add_argument("--initial-weight", action="store_true",
+                              help="Use the fixed MPC weights saved at training start in contract.json")
     cli.add_argument("--duration", type=float,
                      help="Maximum simulated seconds per episode (20 by default, or the selected test's duration)")
     cli.add_argument("--episodes", type=int, default=1)
@@ -173,6 +176,7 @@ def main(args):
     from mpx_rl.runtime import DEFAULT_PUSH_VELOCITY_LIMIT, restore_contract, weight_options
     from mpx_rl.deployment import load_deployment_spec
     from mpx_rl.bridge import BatchedWeightMPC
+    from mpx_rl.weights import config_weight_diagonals
     from mpx_rl.mujoco_deployment import (
         CheckpointPolicy, MujocoDeployment, ObservationHistory, make_model, rotation, terrain_defaults,
     )
@@ -223,22 +227,32 @@ def main(args):
                        spawn_origin=args.origin, spawn_yaw=args.yaw, roughness=args.roughness, **full_terrain)
     sim = MujocoDeployment(model, spec, args.origin)
     history = ObservationHistory(spec, args.seed, args.observation_noise)
-    bridge = BatchedWeightMPC(1, saved.get("nominal_diagonals"), device=args.device)
+    base_diagonals = saved["nominal_diagonals"]
+    mode = "adaptive_weights"
+    if args.nominal:
+        base_diagonals = config_weight_diagonals(config_go2.W_NOMINAL)
+        mode = "nominal"
+    elif args.initial_weight:
+        mode = "initial_weight"
+    bridge = BatchedWeightMPC(1, base_diagonals, device=args.device)
     # Initialize JAX's CUDA solver before torch initializes cu118's libraries;
     # both distributions contain libcusolver.so.11 with different CUDA builds.
-    policy = None if args.nominal else CheckpointPolicy(
+    policy = CheckpointPolicy(
         checkpoint, spec["observation_dim"], args.device, num_actions=weights.action_dim,
-    )
+    ) if mode == "adaptive_weights" else None
     previous_action = np.zeros(weights.action_dim, dtype=np.float32)
     commands = np.asarray(initial_command, dtype=np.float32)
     zero = torch.zeros((1, weights.action_dim), device=args.device)
-    nominal_scales = torch.ones((1, weights.weight_size), device=args.device)
+    unit_scales = torch.ones((1, weights.weight_size), device=args.device)
     reset = torch.ones(1, dtype=torch.bool, device=args.device)
     no_reset = torch.zeros_like(reset)
 
     def control(observation, reset_mask):
-        action = zero if args.nominal else policy(observation)
-        scales = nominal_scales if args.nominal else weights(action)
+        if policy is None:
+            action, scales = zero, unit_scales
+        else:
+            action = policy(observation)
+            scales = weights(action)
         applied_scales = weights.expand(scales)
         measured = tuple(torch.tensor(x[None], device=args.device) for x in sim.measurements())
         command = torch.tensor(commands[None], device=args.device)
@@ -395,7 +409,7 @@ def main(args):
             monitor.close()
         raise RuntimeError("No evaluation control steps completed")
     report = {"simulator": "native_mujoco", "mujoco_version": mujoco.__version__, "device": args.device,
-              "mode": "nominal" if args.nominal else "adaptive_weights", "checkpoint": str(checkpoint),
+              "mode": mode, "checkpoint": str(checkpoint),
               "observation_dim": spec["observation_dim"], **weights.metadata(), "scale_min": weights.scale_min,
               "action_names": weights.action_names, "scale_names": weights.scale_names,
               "policy_joint_names": spec["policy_joint_names"], "motor_joint_names": spec["motor"]["joint_names"],

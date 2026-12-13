@@ -21,6 +21,14 @@ from omni.isaac.lab.managers import CurriculumTermCfg, EventTermCfg
 from omni.isaac.lab.terrains import MeshPlaneTerrainCfg
 from omni.isaac.lab.terrains.height_field import hf_terrains
 
+from .action_rates import ACTION_RATE_FUNCS, SCTR_RATES
+# Keep reward paths in previously serialized env.yaml files importable.
+from .action_rates import (
+    log_scale_rate_l2 as log_scale_rate_l2,
+    scale_rate_l2 as scale_rate_l2,
+    sctr_reg_scale_rate as sctr_reg_scale_rate,
+    sctr_scale_rate as sctr_scale_rate,
+)
 from .actions import FOOT_NAMES, MPCWeightActionCfg
 from .actuation import go2_joint_armature
 from .contact import sum_contact_patches
@@ -61,8 +69,8 @@ def rotate_terrain_types(env, env_ids):
 
 
 def push_strength(env, env_ids):
-    """Ramp the horizontal velocity impulse to 0.2 m/s over 25,000 control steps."""
-    limit = 0.2 * min(env.common_step_counter / 25_000, 1.0)
+    """Ramp the horizontal velocity perturbation to the configured limit over 25,000 control steps."""
+    limit = DEFAULT_PUSH_VELOCITY_LIMIT * min(env.common_step_counter / 25_000, 1.0)
     push = env.event_manager.get_term_cfg("push_robot")
     push.params["velocity_range"] = {"x": (-limit, limit), "y": (-limit, limit)}
     return limit
@@ -122,32 +130,6 @@ def base_height_l2(env, sensor_cfg, target_height):
     terrain_height = torch.where(hit_count > 0, terrain_height, env.scene.env_origins[:, 2])
     base_height = env.scene["robot"].data.root_pos_w[:, 2] - terrain_height
     return (base_height - target_height).square()
-
-
-def scale_rate_l2(env):
-    """Sum the squared changes of the MPC weight scales."""
-    term = env.action_manager.get_term("mpc_weights")
-    return (term.processed_actions - term.previous_scales).square().sum(dim=1)
-
-
-def log_scale_rate_l2(env):
-    """Sum the squared changes of the natural log of the MPC weight scales."""
-    term = env.action_manager.get_term("mpc_weights")
-    return (term.processed_actions.log() - term.previous_scales.log()).square().sum(dim=1)
-
-
-def sctr_scale_rate(env):
-    """Weight the predicted MPC trajectory change by the MPC tracking metric."""
-    term = env.action_manager.get_term("mpc_weights")
-    if term.cfg.nominal_only:
-        return torch.zeros_like(term.processed_actions[:, 0])
-    return term.bridge.scale_sensitivity_cost
-
-
-def sctr_reg_scale_rate(env):
-    """Normalize SCTR costs by their L2 norm across environments."""
-    cost = sctr_scale_rate(env)
-    return cost / (1.0 + torch.linalg.vector_norm(cost))
 
 
 class FootContactForce(ManagerTermBase):
@@ -243,17 +225,17 @@ class Go2MPCEnvCfg(UnitreeGo2RoughEnvCfg):
         air_time_reward.params["target_air_time"] = (1.0 - config_go2_cen.duty_factor) / config_go2_cen.step_freq
         self.rewards.feet_air_time.weight=0.25
         self.rewards.action_rate_l2.weight = 0.0
-        self.rewards.undesired_contacts = RewTerm(
-            func=undesired_contacts,
-            weight = 0.0,
-            params={
-                "sensor_cfg": SceneEntityCfg(
-                    "contact_forces",
-                    body_names=r"(FL|FR|RL|RR)_(thigh|calf)",
-                ),
-                "threshold":1.0,
-            },
-        )
+        # self.rewards.undesired_contacts = RewTerm(
+        #     func=undesired_contacts,
+        #     weight = 0.0,
+        #     params={
+        #         "sensor_cfg": SceneEntityCfg(
+        #             "contact_forces",
+        #             body_names=r"(FL|FR|RL|RR)_(thigh|calf)",
+        #         ),
+        #         "threshold":1.0,
+        #     },
+        # )
 
     def configure_terrain(self, terrain_types, small_terrain, *,
                           curriculum_enabled=True, curriculum_speed=DEFAULT_TERRAIN_CURRICULUM_SPEED,
@@ -276,8 +258,8 @@ class Go2MPCEnvCfg(UnitreeGo2RoughEnvCfg):
             "plane": 0.1,
             "boxes": 0.3,
             "random_rough": 0.2,
-            "hf_hyramid_slope": 0.2,
-            "hf_hyramid_slope_inv": 0.2,
+            "hf_pyramid_slope": 0.2,
+            "hf_pyramid_slope_inv": 0.2,
         }
         for name, sub_terrain in generator.sub_terrains.items():
             sub_terrain.proportion = terrain_weights.get(name, 1.0)
@@ -351,14 +333,9 @@ class Go2MPCEnvCfg(UnitreeGo2RoughEnvCfg):
 
     def configure_action_rate(self, mode, weight):
         term = self.rewards.action_rate_l2
-        term.func = {
-            "linear": scale_rate_l2,
-            "log": log_scale_rate_l2,
-            "sctr": sctr_scale_rate,
-            "sctr-reg": sctr_reg_scale_rate,
-        }[mode]
+        term.func = ACTION_RATE_FUNCS[mode]
         term.weight = weight
-        self.actions.mpc_weights.compute_scale_sensitivity = mode in ("sctr", "sctr-reg") and weight != 0.0
+        self.actions.mpc_weights.compute_scale_sensitivity = mode in SCTR_RATES and weight != 0.0
 
     def configure_asymmetric_observations(self):
         policy = self.observations.policy

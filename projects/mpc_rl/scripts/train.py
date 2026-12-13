@@ -48,7 +48,7 @@ def main(args, app):
     import torch
     from omni.isaac.lab.envs import ManagerBasedRLEnv
     from omni.isaac.lab.utils.io import dump_yaml
-    from rsl_rl.runners import OnPolicyRunner
+    from mpx_rl.runner import TerrainLoggingRunner
     from mpx_rl.wrapper import CachedRslRlWrapper
 
     if args.checkpoint:
@@ -88,7 +88,7 @@ def main(args, app):
             runner = WandbOnPolicyRunner(env, agent_cfg, str(log_dir), args.device, wandb_run=run)
             stack.callback(runner.writer.close)
         else:
-            runner = OnPolicyRunner(env, agent_cfg, log_dir=str(log_dir), device=args.device)
+            runner = TerrainLoggingRunner(env, agent_cfg, log_dir=str(log_dir), device=args.device)
         runner.add_git_repo_to_log(__file__)
         if args.checkpoint:
             runner.load(str(args.checkpoint.resolve()))

@@ -3,9 +3,9 @@
 import os
 from urllib.parse import urlsplit
 
-from rsl_rl.runners import OnPolicyRunner
 from torch.utils.tensorboard import SummaryWriter
 
+from .runner import TerrainLoggingRunner
 from .runtime import push_enabled, selected_terrain_types, terrain_curriculum_options
 
 
@@ -70,7 +70,7 @@ class _TrainingSummaryWriter(SummaryWriter):
             self.iteration_metrics[tag] = scalar_value
 
 
-class WandbOnPolicyRunner(OnPolicyRunner):
+class WandbOnPolicyRunner(TerrainLoggingRunner):
     def __init__(self, env, train_cfg, log_dir, device, *, wandb_run):
         super().__init__(env, train_cfg, log_dir=log_dir, device=device)
         self.wandb_run = wandb_run

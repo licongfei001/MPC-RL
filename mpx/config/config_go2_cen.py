@@ -54,11 +54,11 @@ u_ref = jnp.zeros(m)  # Reference controls (concatenated torques)
 
 ## Around Nominal Weights
 W_NOMINAL = {
-    "pos": jnp.eye(3) * 1e4,
-    "rot": jnp.eye(3) * 1e3,
+    "pos": jnp.diag(jnp.array([0, 0, 3000])),
+    "rot": jnp.diag(jnp.array([3000, 3000, 1000])),
     "q": jnp.eye(n_joints) * 1e-1,
-    "vel": jnp.eye(3) * 5e3,
-    "omega": jnp.eye(3) * 1e3,
+    "vel": jnp.diag(jnp.array([5., 5., 5000.])),
+    "omega": jnp.eye(3) * 1e2,
     "dq": jnp.eye(n_joints) * 1e-1,
     "contact": jnp.diag(jnp.tile(jnp.array([1e4, 1e4, 1e5]), n_contact)),
     "tau": jnp.eye(n_joints) * 1e-1,
@@ -76,7 +76,7 @@ Qtau  = jnp.diag(jnp.ones(n_joints))  # Cost matrix for torques
 Q_grf = jnp.diag(jnp.ones(3*n_contact))  # Cost matrix for ground reaction forces
 
 # For the leg contact cost, repeat the unit cost for each contact point.
-Qleg = jnp.diag(jnp.tile(jnp.array([1,1,1]),n_contact))
+Qleg = jnp.diag(jnp.tile(jnp.array([10,10,10]),n_contact))
 
 W = {"pos": Qp, "rot": Qrot, "q": Qq, "vel": Qdp, "omega": Qomega, "dq": Qdq, "contact": Qleg, "tau": Qtau, "grf": Q_grf}
 

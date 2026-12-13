@@ -54,6 +54,12 @@ def nominal_matrices(config_weights):
     return result
 
 
+def config_weight_diagonals(config_weights):
+    import numpy as np
+
+    return {key: np.diag(matrix).tolist() for key, matrix in nominal_matrices(config_weights).items()}
+
+
 def scale_weights(nominal, scales):
     """Pure JAX function; a single environment, suitable for jit(vmap)."""
     import jax.numpy as jnp

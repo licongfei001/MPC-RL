@@ -124,13 +124,22 @@ bash projects/mpc_rl/scripts/python.sh projects/mpc_rl/scripts/train.py \
 
 例如，分别用 `--terrain rough --seed 42 --terrain-curriculum --terrain-curriculum-speed 2` 和 `--terrain rough --seed 42 --no-terrain-curriculum` 训练，其余训练参数保持相同并使用不同的 `--log-dir`。两个课程参数会记录在 `contract.json` 和 W&B 配置中。续训和回放可以通过命令行覆盖。旧 checkpoint 继续使用原来的升级距离，除非显式传入新的速度参数。
 
-`--push` 在任意地形上开启随机推扰及其课程，随机间隔 10–15 秒给基座水平速度加一个扰动。每轴扰动上限随控制步数从 0 增到 0.2 m/s，25,000 步到达上限。地形选择和推扰开关会保存到 `contract.json`，续训和回放默认读取这些值，可分别通过地形参数及 `--push` 或 `--no-push` 覆盖。
+`--push` 在任意地形上开启随机推扰及其课程，随机间隔 10–15 秒给基座水平速度加一个扰动。每轴扰动上限随控制步数线性增加，25,000 步时达到 `DEFAULT_PUSH_VELOCITY_LIMIT`（默认 0.5 m/s）。地形选择和推扰开关会保存到 `contract.json`，续训和回放默认读取这些值，可分别通过地形参数及 `--push` 或 `--no-push` 覆盖。
 
 `--action-rate linear` 对相邻两步的 MPC 权重 scale 做差、平方并求和。`--action-rate log` 先对两步的 scale 分别取自然对数，再做差、平方并求和。两种模式都在 12 组或 48 个 scale 上求和。
 
 `--action-rate sctr` 固定当前 MPC 的测量状态、参考轨迹和 warm start，在上一时刻的 scale 处仅对 SQP 的输入轨迹 `U`（关节速度和足端力）求方向导数 `D Δs`。在旧权重对应的状态轨迹处，把 MPC 的跟踪权重通过残差对输入的雅可比映射到输入空间，得到 `Wᵤ`，并在全部 `N` 个输入步上计算二次型 `Δsᵀ Dᵀ Wᵤ D Δs`。摩擦屏障仍参与 SQP 求解，二次型使用 MPC 的跟踪权重矩阵。
 
 `--action-rate sctr-reg` 将同一步各并行环境的 SCTR 二次型组成向量 `q`，先计算 `q / (1 + ‖q‖₂)`，再乘惩罚系数 `-λ`。
+
+以下四种模式对每个环境的原始 SCTR 二次型 `h` 独立计算，不做跨环境归一化。表中公式均在乘惩罚系数之前计算。
+
+| `--action-rate` | 损失函数 | 公式 |
+| --- | --- | --- |
+| `pse-hub` | Pseudo-Huber | `sqrt(1 + h²) - 1` |
+| `cau` | Cauchy | `ln(1 + h²)` |
+| `wel` | Welsch | `1 - exp(-h²)` |
+| `ge-mc` | Geman-McClure | `h² / (1 + h²)` |
 
 所有模式的 episode 第一步都与基准 scale `1` 比较。用 `--action-rate-weight -0.01` 设置惩罚系数，启用模式时的默认值为 `-0.01`，对应 `λ = 0.01`。设为 `0` 可关闭惩罚。新训练省略 `--action-rate` 时默认关闭。续训会读取 checkpoint 的模式和系数，也可以通过命令行调整。
 
